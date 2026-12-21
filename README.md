@@ -101,7 +101,7 @@ psexec \\TARGET -s -d powershell.exe -NonInteractive -WindowStyle Hidden `
 
 > ⚠️ **Security note:** In regulated or high-sensitivity environments, download the script to an offline staging machine first, verify the SHA256 hash against `CHECKSUMS.txt`, then deploy from an internal share. Do not execute remote scripts directly in environments where living-off-the-land execution is monitored or restricted.
 
-Output: `TRG_<hostname>_<timestamp>.zip` in the specified directory.
+Output: `TRG_<hostname>_<timestamp>.zip` in the specified directory, holding a single `TRG_<hostname>_<timestamp>\` folder.
 
 ### Command-line options
 
@@ -126,37 +126,38 @@ Nothing leaves the host unless you pass `-HashLookup` or `-GeoIP`. The report he
 
 ```
 TRG_HOSTNAME_20260319_091103.zip
-├── triage_report.html              ← open this first
-├── triage_metadata.json            ← collection summary, risk level, IOC file version, online lookups
-├── Processes\
-│   └── processes.csv               ← SHA256, signature, Suspicious column
-├── Network\
-│   ├── tcp_connections.csv         ← Risk + reason, process, publisher, parent, cmdline, Geo*
-│   ├── connections_flagged.csv     ← only ALERT / SUSPICIOUS sockets
-│   ├── udp_endpoints.csv
-│   ├── named_pipes.csv             ← OwnerPID + C2 pattern matches
-│   └── dns_cache.csv               ← entropy + DGA / tunnel verdict
-├── Persistence\
-│   ├── autoruns.csv                ← Run keys, Winlogon, IFEO, COM…
-│   ├── scheduled_tasks.csv
-│   └── services.csv
-├── Users\
-│   ├── kerberos_tickets.txt
-│   └── ps_history_<user>.txt
-├── Logs\
-│   ├── evtx_Security.csv
-│   └── *.evtx                      ← raw copies for Chainsaw / Hayabusa
-├── Forensics\
-│   ├── triage_highlights.csv       ← CRITICAL/HIGH/MEDIUM findings, MITRE-tagged
-│   ├── hashes.txt / hashes.csv     ← every unique SHA256 with path and source
-│   ├── hash_intel.csv              ← -HashLookup: MalwareBazaar verdict per binary
-│   ├── threatfox_iocs.csv          ← -HashLookup: C2 of the malware found, LiveMatch flag
-│   ├── browser_history_all.csv
-│   ├── shadow_copies.csv
-│   └── prefetch.csv                ← attacker tool names flagged
-└── Config\
-    ├── firewall_rules_inbound.csv
-    └── ads_scan.csv
+└── TRG_HOSTNAME_20260319_091103\        ← one folder per host, files never spill out
+    ├── triage_report.html              ← open this first
+    ├── triage_metadata.json            ← collection summary, risk level, IOC file version, online lookups
+    ├── Processes\
+    │   └── processes.csv               ← SHA256, signature, Suspicious column
+    ├── Network\
+    │   ├── tcp_connections.csv         ← Risk + reason, process, publisher, parent, cmdline, Geo*
+    │   ├── connections_flagged.csv     ← only ALERT / SUSPICIOUS sockets
+    │   ├── udp_endpoints.csv
+    │   ├── named_pipes.csv             ← OwnerPID + C2 pattern matches
+    │   └── dns_cache.csv               ← entropy + DGA / tunnel verdict
+    ├── Persistence\
+    │   ├── autoruns.csv                ← Run keys, Winlogon, IFEO, COM…
+    │   ├── scheduled_tasks.csv
+    │   └── services.csv
+    ├── Users\
+    │   ├── kerberos_tickets.txt
+    │   └── ps_history_<user>.txt
+    ├── Logs\
+    │   ├── evtx_Security.csv
+    │   └── *.evtx                      ← raw copies for Chainsaw / Hayabusa
+    ├── Forensics\
+    │   ├── triage_highlights.csv       ← CRITICAL/HIGH/MEDIUM findings, MITRE-tagged
+    │   ├── hashes.txt / hashes.csv     ← every unique SHA256 with path and source
+    │   ├── hash_intel.csv              ← -HashLookup: MalwareBazaar verdict per binary
+    │   ├── threatfox_iocs.csv          ← -HashLookup: C2 of the malware found, LiveMatch flag
+    │   ├── browser_history_all.csv
+    │   ├── shadow_copies.csv
+    │   └── prefetch.csv                ← attacker tool names flagged
+    └── Config\
+        ├── firewall_rules_inbound.csv
+        └── ads_scan.csv
 ```
 
 **19 modules. One pass. One ZIP.**

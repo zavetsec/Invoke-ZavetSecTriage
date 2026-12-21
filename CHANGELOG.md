@@ -26,6 +26,8 @@ Two tools merged in, so one run answers "what is this host talking to, and is an
 - Nothing leaves the host by default.
 
 ### Fixes from the first real-host run
+- Output ZIP now holds one `TRG_<host>_<time>\` folder instead of loose files; the release ZIP likewise unpacks into `Invoke-ZavetSecTriage-v1.5\`.
+- Report header: logo is the title text only (diamond icon removed).
 - **Risk level and counters were wrong on Windows PowerShell 5.1** (also in 1.4): under StrictMode `.Count` on a single result or on nothing throws, so CRITICAL / MEDIUM totals, per-category badges, the suspicious-process count and tab stayed empty, and a host with a CRITICAL finding was rated HIGH. All such counts now go through `@()`.
 - Named pipe `PSHost.<time>.<pid>.<appdomain>.powershell` is created by every PowerShell window and was reported as CRITICAL C2. Now only flagged when the host is not powershell / pwsh / powershell_ise (unmanaged PowerShell inside another process, the real indicator).
 - PowerShell history: admin-common patterns (`Bypass`, `-NoProfile`, `Invoke-WebRequest`, `DownloadString`, `DownloadFile`, `schtasks /create`) are now MEDIUM (`weakCmdPatterns`); strong ones stay HIGH. `iex` now also matches `IEX(`.

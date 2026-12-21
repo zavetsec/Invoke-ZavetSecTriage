@@ -128,7 +128,7 @@ $global:PhaseCount   = 0
 $global:TotalPhases  = 19
 $hostname            = $env:COMPUTERNAME
 $timestamp           = Get-Date -Format 'yyyyMMdd_HHmmss'
-$triageRoot          = Join-Path $env:TEMP "ZS_${hostname}_${timestamp}"
+$triageRoot          = Join-Path $env:TEMP "TRG_${hostname}_${timestamp}"   # also the folder name inside the ZIP
 $null                = New-Item -ItemType Directory -Path $triageRoot -Force
 
 foreach ($d in @('System','Processes','Network','Persistence',
@@ -3048,14 +3048,6 @@ body::after {
 .header-grid { display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:20px; position:relative; z-index:1; }
 
 .header-brand { display:flex; align-items:center; gap:14px; }
-.brand-icon {
-  width:44px; height:44px;
-  border:1.5px solid var(--accent);
-  display:flex; align-items:center; justify-content:center;
-  font-size:20px; color:var(--accent);
-  box-shadow:0 0 18px var(--accent3), inset 0 0 10px rgba(0,255,136,.08);
-  flex-shrink:0;
-}
 .header-title h1 {
   font-family:var(--font-ui);
   font-size:26px; font-weight:700;
@@ -3430,7 +3422,6 @@ td.warn { color:var(--yellow); }
   <div class="header-corner-br"></div>
   <div class="header-grid">
     <div class="header-brand">
-      <div class="brand-icon">&#9670;</div>
       <div class="header-title">
         <h1>Triage Report</h1>
         <div class="sub">ZavetSec Express Triage v1.5 <span class="dot"></span> DFIR <span class="dot"></span> Zero Dependencies</div>
@@ -3688,7 +3679,10 @@ $zipPath = Join-Path $OutputDir $zipName
 
 try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    [System.IO.Compression.ZipFile]::CreateFromDirectory($triageRoot, $zipPath)
+    # includeBaseDirectory = $true: the ZIP holds one TRG_<host>_<time>\ folder, so
+    # unpacking several hosts side by side never mixes their files
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($triageRoot, $zipPath,
+        [System.IO.Compression.CompressionLevel]::Optimal, $true)
     $zipMB = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)
     Write-OK "ZIP created: $zipName ($zipMB MB)"
 } catch {

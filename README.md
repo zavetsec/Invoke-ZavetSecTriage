@@ -61,6 +61,8 @@ That's what this tool is for.
 
 ## Quick start
 
+**Easiest:** download `Invoke-ZavetSecTriage-v1.5.zip` from [Releases](https://github.com/zavetsec/Invoke-ZavetSecTriage/releases/latest), unpack — you get one folder with the script and `iocs.json` side by side — and run from an elevated prompt.
+
 ```powershell
 # Download script + IOC lists, verify hashes, then run — recommended in sensitive environments
 $d = "$env:TEMP\ZavetSecTriage"; New-Item -ItemType Directory $d -Force | Out-Null
@@ -490,7 +492,7 @@ Collected artifacts may include credentials-adjacent data and personal informati
 
 | Metric | Typical value |
 |---|---|
-| Runtime | 3–5 minutes on a modern workstation (`-SkipHashing` cuts the process phase to seconds) |
+| Runtime | 1–5 minutes on a modern workstation (`-SkipHashing` cuts the process phase to seconds); `-HashLookup` adds ~1 s per unique binary (≈2–5 min) |
 | Peak RAM | < 150 MB |
 | Archive size | 15–40 MB (no raw EVTX copy: 3–8 MB) |
 | Disk writes | One temp folder in `%TEMP%`, removed on completion |

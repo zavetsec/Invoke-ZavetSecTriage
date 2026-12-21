@@ -543,8 +543,8 @@ function Get-GeoIpBatch {
 }
 
 # Known attacker tools flagged in Prefetch automatically.
-# Prefetch only records executables, so PowerShell modules (PowerView, PowerUp,
-# Invoke-*) and Linux tools never match here and are deliberately not listed.
+# Prefetch only records executables, so PowerShell script modules and Linux
+# tools can never match here and are deliberately not listed.
 $knownAttackerTools = @(
     'MIMIKATZ', 'MIMI', 'PROCDUMP', 'PROCESSHACKER', 'PCHUNTER',
     'WCESVR', 'GSECDUMP', 'FGDUMP', 'PWDUMP', 'XORDUMP',

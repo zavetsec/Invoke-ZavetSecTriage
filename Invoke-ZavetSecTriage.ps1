@@ -542,7 +542,9 @@ function Get-GeoIpBatch {
     return $result
 }
 
-# Known attacker tools flagged in Prefetch automatically
+# Known attacker tools flagged in Prefetch automatically.
+# Prefetch only records executables, so PowerShell modules (PowerView, PowerUp,
+# Invoke-*) and Linux tools never match here and are deliberately not listed.
 $knownAttackerTools = @(
     'MIMIKATZ', 'MIMI', 'PROCDUMP', 'PROCESSHACKER', 'PCHUNTER',
     'WCESVR', 'GSECDUMP', 'FGDUMP', 'PWDUMP', 'XORDUMP',
@@ -560,8 +562,7 @@ $knownAttackerTools = @(
     'ADVANCED_IP_SCANNER', 'SOFTPERFECT',
     'ADEXPLORER', 'LDAPADMIN',
     'CERTUTIL', 'MSHTA', 'REGSVR32', 'INSTALLUTIL', 'REGASM',
-    'SEATBELT', 'WINPEAS', 'LINPEAS', 'POWERUP', 'POWERVIEW',
-    'INVOKE-MIMIKATZ', 'INVOKE-OBFUSCATION'
+    'SEATBELT', 'WINPEAS'
 )
 
 # -------------------------------------------------------

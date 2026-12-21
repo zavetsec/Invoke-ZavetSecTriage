@@ -24,6 +24,7 @@ Two tools merged in, so one run answers "what is this host talking to, and is an
 - Report: Risk column with colour, Flagged and DNS Cache tabs, Threat Intel section, `ONLINE` flag in the header; MITRE links no longer carry a trailing space.
 - `triage_metadata.json`: `OnlineLookups` records what left the host.
 - Nothing leaves the host by default.
+- Prefetch tool list: removed entries that can never match a Prefetch file (PowerShell modules PowerView, PowerUp, Invoke-Mimikatz, Invoke-Obfuscation; Linux-only LinPEAS). They also tripped Microsoft Defender AMSI (`Trojan:PowerShell/PSAttackTool.A`) on the whole script.
 
 ## 1.4
 - Per-path SHA256 / Authenticode caching (large speed-up on busy hosts).

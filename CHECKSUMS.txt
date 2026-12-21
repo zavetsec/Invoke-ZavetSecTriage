@@ -1,1 +1,2 @@
-a7ae50ed11ac242d6ce213698922c0ec864eea5a8aa67c3e91c7128219866827  Invoke-ZavetSecTriage.ps1
+001ab03b6d5ca116245e5a44935bcf48bb6c96c010ff6c28bdfe2e42b19a9b8d  Invoke-ZavetSecTriage.ps1
+17ec6a7752d82844d78504eed4cff7f3d990e2f6290c27727dd7c0a398c139ae  iocs.json

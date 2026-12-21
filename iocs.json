@@ -1,0 +1,326 @@
+{
+  "_comment": "ZavetSec Express Triage IOC lists. Edit freely: the script reads this file at start. Regex fields use .NET regex, matched case-insensitively.",
+  "version": "2026.12.21",
+  "prefetchTools": {
+    "_match": "regex against the Prefetch executable name",
+    "items": [
+      "MIMIKATZ",
+      "MIMI",
+      "PROCDUMP",
+      "PROCESSHACKER",
+      "PCHUNTER",
+      "WCESVR",
+      "GSECDUMP",
+      "FGDUMP",
+      "PWDUMP",
+      "XORDUMP",
+      "PSEXEC",
+      "PSEXESVC",
+      "PAEXEC",
+      "REMCOM",
+      "CRACKMAPEXEC",
+      "COBALT",
+      "BEACON",
+      "COBALTSTRIKE",
+      "CS_BEACON",
+      "METERPRETER",
+      "METASPLOIT",
+      "MSFRPC",
+      "NMAP",
+      "MASSCAN",
+      "ZMAP",
+      "ANGRYIPSCAN",
+      "RUSTSCAN",
+      "NETCAT",
+      "NC64",
+      "NCAT",
+      "SOCAT",
+      "REGEORG",
+      "CHISEL",
+      "LIGOLO",
+      "FRPC",
+      "GOPROXY",
+      "RUBEUS",
+      "KEKEO",
+      "IMPACKET",
+      "SECRETSDUMP",
+      "LAZAGNE",
+      "NIRSOFT",
+      "WEBBROWSERPASSVIEW",
+      "CREDENTIALSFILEVIEW",
+      "NBTSCAN",
+      "BLOODHOUND",
+      "SHARPHOUND",
+      "ADRECON",
+      "RCLONE",
+      "MEGACMD",
+      "WINSCP",
+      "FILEZILLA",
+      "TIGHTVNC",
+      "ULTRAVNC",
+      "REALVNC",
+      "ANYDESK",
+      "ADVANCED_IP_SCANNER",
+      "SOFTPERFECT",
+      "ADEXPLORER",
+      "LDAPADMIN",
+      "CERTUTIL",
+      "MSHTA",
+      "REGSVR32",
+      "INSTALLUTIL",
+      "REGASM",
+      "SEATBELT",
+      "WINPEAS",
+      "LINPEAS",
+      "POWERUP",
+      "POWERVIEW",
+      "INVOKE-MIMIKATZ",
+      "INVOKE-OBFUSCATION"
+    ]
+  },
+  "psOffensiveTools": {
+    "_match": "literal, case-insensitive, in PowerShell history, process command lines and PowerShell 4104 script blocks",
+    "items": [
+      {
+        "name": "Invoke-Mimikatz",
+        "mitre": "T1003.001"
+      },
+      {
+        "name": "Invoke-DCSync",
+        "mitre": "T1003.006"
+      },
+      {
+        "name": "Out-Minidump",
+        "mitre": "T1003.001"
+      },
+      {
+        "name": "Get-GPPPassword",
+        "mitre": "T1552.006"
+      },
+      {
+        "name": "Invoke-Kerberoast",
+        "mitre": "T1558.003"
+      },
+      {
+        "name": "Invoke-Rubeus",
+        "mitre": "T1558"
+      },
+      {
+        "name": "PowerView",
+        "mitre": "T1087.002"
+      },
+      {
+        "name": "Get-DomainUser",
+        "mitre": "T1087.002"
+      },
+      {
+        "name": "Get-NetDomain",
+        "mitre": "T1482"
+      },
+      {
+        "name": "Find-InterestingDomainAcl",
+        "mitre": "T1069.002"
+      },
+      {
+        "name": "Invoke-ShareFinder",
+        "mitre": "T1135"
+      },
+      {
+        "name": "Invoke-UserHunter",
+        "mitre": "T1033"
+      },
+      {
+        "name": "Invoke-BloodHound",
+        "mitre": "T1087.002"
+      },
+      {
+        "name": "Invoke-ACLScanner",
+        "mitre": "T1069.002"
+      },
+      {
+        "name": "PowerUp",
+        "mitre": "T1068"
+      },
+      {
+        "name": "Invoke-AllChecks",
+        "mitre": "T1068"
+      },
+      {
+        "name": "Invoke-PrivescCheck",
+        "mitre": "T1068"
+      },
+      {
+        "name": "PowerSploit",
+        "mitre": "T1059.001"
+      },
+      {
+        "name": "PowerSharpPack",
+        "mitre": "T1059.001"
+      },
+      {
+        "name": "Invoke-Obfuscation",
+        "mitre": "T1027"
+      },
+      {
+        "name": "Invoke-ReflectivePEInjection",
+        "mitre": "T1620"
+      },
+      {
+        "name": "Invoke-Shellcode",
+        "mitre": "T1055"
+      },
+      {
+        "name": "Invoke-NinjaCopy",
+        "mitre": "T1006"
+      },
+      {
+        "name": "Invoke-TokenManipulation",
+        "mitre": "T1134"
+      },
+      {
+        "name": "Invoke-CredentialInjection",
+        "mitre": "T1134"
+      },
+      {
+        "name": "Invoke-Inveigh",
+        "mitre": "T1557.001"
+      },
+      {
+        "name": "Invoke-TheHash",
+        "mitre": "T1550.002"
+      },
+      {
+        "name": "Invoke-SMBExec",
+        "mitre": "T1021.002"
+      },
+      {
+        "name": "Invoke-WMIExec",
+        "mitre": "T1047"
+      },
+      {
+        "name": "Invoke-PowerShellTcp",
+        "mitre": "T1059.001"
+      },
+      {
+        "name": "Invoke-Portscan",
+        "mitre": "T1046"
+      },
+      {
+        "name": "Add-Persistence",
+        "mitre": "T1547"
+      },
+      {
+        "name": "Invoke-PSInject",
+        "mitre": "T1055"
+      },
+      {
+        "name": "Invoke-Seatbelt",
+        "mitre": "T1082"
+      },
+      {
+        "name": "Invoke-WinPEAS",
+        "mitre": "T1082"
+      },
+      {
+        "name": "Invoke-SharpHound",
+        "mitre": "T1087.002"
+      }
+    ]
+  },
+  "suspCmdPatterns": {
+    "_match": "regex against command lines, service paths, task actions, PowerShell history",
+    "items": [
+      "-encodedcommand",
+      "-enc ",
+      "-nop ",
+      "-noprofile",
+      "frombase64string",
+      "downloadstring",
+      "downloadfile",
+      "iex ",
+      "invoke-expression",
+      "invoke-webrequest",
+      "bypass",
+      "certutil.*-decode",
+      "certutil.*-urlcache",
+      "bitsadmin.*/transfer",
+      "mshta.*http",
+      "regsvr32.*/u.*/s.*/i",
+      "rundll32.*javascript",
+      "wmic.*/node:",
+      "net.*user.*/add",
+      "net.*localgroup.*administrators",
+      "sc.*create.*binpath",
+      "schtasks.*/create",
+      "powershell.*-w.*hidden",
+      "start-process.*hidden"
+    ]
+  },
+  "c2PipePatterns": {
+    "_match": "regex against named pipe names (Chromium mojo.* / chrome.* IPC pipes are excluded on purpose)",
+    "items": [
+      "msagent_",
+      "postex_",
+      "msse-",
+      "status_[0-9]",
+      "ntsvcs[0-9]",
+      "wkssvc[0-9]",
+      "isapi[0-9]",
+      "netsvc[0-9]",
+      "gecko[0-9]",
+      "PSHost\\.[0-9]+\\.[0-9]+\\.",
+      "MSSE-[0-9]+-server",
+      "postex_ssh_[0-9]+"
+    ]
+  },
+  "netLolbins": {
+    "_match": "process name without .exe; network activity by these is scored",
+    "items": [
+      "certutil",
+      "bitsadmin",
+      "mshta",
+      "wscript",
+      "cscript",
+      "regsvr32",
+      "rundll32",
+      "msiexec",
+      "powershell",
+      "powershell_ise",
+      "pwsh",
+      "cmd",
+      "wmic",
+      "odbcconf",
+      "pcalua",
+      "cmstp",
+      "expand",
+      "extrac32",
+      "ieexec",
+      "mavinject",
+      "msdeploy",
+      "msdt",
+      "presentationhost",
+      "replace",
+      "rpcping",
+      "syncappvpublishingserver",
+      "tttracer",
+      "vbc",
+      "xwizard",
+      "appsyncpublishingserver",
+      "appvlp",
+      "dnscmd",
+      "esentutl",
+      "forfiles",
+      "hh",
+      "infdefaultinstall",
+      "makecab",
+      "schtasks",
+      "bcdedit",
+      "regasm",
+      "regsvcs",
+      "installutil",
+      "msbuild",
+      "curl",
+      "wget"
+    ]
+  }
+}

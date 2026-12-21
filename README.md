@@ -62,14 +62,16 @@ That's what this tool is for.
 ## Quick start
 
 ```powershell
-# Download, verify hash, then run — recommended in sensitive environments
-iwr https://raw.githubusercontent.com/zavetsec/Invoke-ZavetSecTriage/main/Invoke-ZavetSecTriage.ps1 `
-    -OutFile "$env:TEMP\triage.ps1"
+# Download script + IOC lists, verify hashes, then run — recommended in sensitive environments
+$d = "$env:TEMP\ZavetSecTriage"; New-Item -ItemType Directory $d -Force | Out-Null
+$base = 'https://raw.githubusercontent.com/zavetsec/Invoke-ZavetSecTriage/main'
+iwr "$base/Invoke-ZavetSecTriage.ps1" -OutFile "$d\Invoke-ZavetSecTriage.ps1"
+iwr "$base/iocs.json"                 -OutFile "$d\iocs.json"
 
 # Compare with CHECKSUMS.txt in the repo (CI fails if it is out of date)
-Get-FileHash "$env:TEMP\triage.ps1" -Algorithm SHA256
+Get-FileHash "$d\*" -Algorithm SHA256
 
-& "$env:TEMP\triage.ps1"
+& "$d\Invoke-ZavetSecTriage.ps1"
 ```
 
 ```powershell
@@ -95,6 +97,8 @@ psexec \\TARGET -s -d powershell.exe -NonInteractive -WindowStyle Hidden `
     -OutputDir "\\share\output"
 ```
 
+> 📄 **Keep `iocs.json` next to the script.** It holds the attacker tool names, offensive PowerShell tools, command-line and named-pipe patterns. Without it the run still works, but name-based checks are off and the banner and report say so in red. Use `-IocFile <path>` for a custom list.
+
 > ⚠️ **Security note:** In regulated or high-sensitivity environments, download the script to an offline staging machine first, verify the SHA256 hash against `CHECKSUMS.txt`, then deploy from an internal share. Do not execute remote scripts directly in environments where living-off-the-land execution is monitored or restricted.
 
 Output: `TRG_<hostname>_<timestamp>.zip` in the specified directory.
@@ -108,6 +112,7 @@ Output: `TRG_<hostname>_<timestamp>.zip` in the specified directory.
 | `-SkipHashing` | off | Skip SHA256 + Authenticode on process/service binaries for an instant snapshot when speed matters more than integrity verification. Disables `-HashLookup` |
 | `-HashLookup` | off | **Online.** Send the SHA256 of every collected process/service binary to MalwareBazaar (abuse.ch, HTTPS). Hits are enriched from ThreatFox; their C2 IPs/domains are matched against live connections and the DNS cache. Only hashes leave the host, never files |
 | `-ApiKey <key>` | `$env:ABUSECH_AUTH_KEY` | Free abuse.ch Auth-Key for `-HashLookup` ([auth.abuse.ch](https://auth.abuse.ch)). Prefer the environment variable |
+| `-IocFile <path>` | `iocs.json` next to the script | IOC lists to use. Edit or extend it without touching the code |
 | `-HashLookupLimit <n>` | `300` | Max hashes sent; suspicious binaries go first. abuse.ch is queried at ~1 request per second, so 300 hashes ≈ 5 minutes |
 | `-GeoIP` | off | **Online.** Send public remote IPs to ip-api.com (**plain HTTP**, no key) for country / ISP / hosting. A SUSPICIOUS connection to a hosting/VPS network becomes ALERT. Avoid on a host where the attacker may watch the network |
 
@@ -122,7 +127,7 @@ Nothing leaves the host unless you pass `-HashLookup` or `-GeoIP`. The report he
 ```
 TRG_HOSTNAME_20260319_091103.zip
 ├── triage_report.html              ← open this first
-├── triage_metadata.json            ← collection summary, risk level
+├── triage_metadata.json            ← collection summary, risk level, IOC file version, online lookups
 ├── Processes\
 │   └── processes.csv               ← SHA256, signature, Suspicious column
 ├── Network\
@@ -275,9 +280,25 @@ Merged from Invoke-MBHashCheck. For every unique SHA256 collected from processes
 
 Safety: bad Auth-Key stops at once; 3 network errors in a row stop the lookups instead of retrying for hours. `NOT_FOUND` only means MalwareBazaar has no sample — it is **not** a clean verdict. For a standalone list of hashes or a folder scan, the original [Invoke-MBHashCheck](https://github.com/zavetsec/Invoke-MBHashCheck) still works.
 
+### IOC lists (`iocs.json`)
+
+All name and pattern indicators are data, not code. Edit the file, re-run, done.
+
+| Section | Matched against | Finding |
+|---|---|---|
+| `prefetchTools` (72) | Prefetch executable names, regex | CRITICAL — attacker tool executed |
+| `psOffensiveTools` (36, each with a MITRE ID) | PowerShell history, process command lines, **4104 script block logs** — whole-word, case-insensitive | CRITICAL — offensive PowerShell tooling typed, running or executed |
+| `suspCmdPatterns` (24) | command lines, service paths, task actions, PowerShell history, regex | HIGH |
+| `c2PipePatterns` (12) | named pipe names, regex | CRITICAL |
+| `netLolbins` (45) | process names with network activity | network risk score |
+
+Invalid regexes are skipped with a warning; a missing or broken file switches name-based checks off and is shown in the banner, the report header (`IOCS`) and `triage_metadata.json`.
+
+Why a separate file: easier updates, and Microsoft Defender AMSI no longer mistakes a script full of attacker tool names for an attack tool (`Trojan:PowerShell/PSAttackTool.A`).
+
 ### Named pipe C2 detection
 
-Pipe names are matched against known patterns for Cobalt Strike (`postex_*`, `msagent_*`), Sliver, Havoc, and Brute Ratel. Pattern list is static — custom C2 profiles with renamed pipes will not be detected. See `$suspiciousPipes` in the script to extend.
+Pipe names are matched against known patterns for Cobalt Strike (`postex_*`, `msagent_*`), Sliver, Havoc, and Brute Ratel. Pattern list is static — custom C2 profiles with renamed pipes will not be detected. Extend `c2PipePatterns` in `iocs.json`.
 
 ### False positives
 
@@ -522,7 +543,8 @@ The toolkit spans the full incident response and security operations workflow: l
 - [x] Connection risk scoring, DNS DGA/tunnel checks, opt-in GeoIP and MalwareBazaar/ThreatFox with live C2 matching — NetworkConnections and MBHashCheck merged in *(v1.5)*
 - [ ] Amcache / ShimCache module — additional execution evidence
 - [ ] MFT timeline sampling — recent file creations in high-risk directories
-- [ ] Expandable IOC lists — external config file for pipe patterns, attacker tools, domains
+- [x] External IOC lists — `iocs.json` for tools, offensive PowerShell, command-line and pipe patterns *(v1.5)*
+- [ ] Domain / IP IOC lists in `iocs.json` matched against connections, DNS cache and browser history
 - [ ] JSON-only output mode — for SIEM ingestion pipelines
 
 ---
@@ -530,8 +552,8 @@ The toolkit spans the full incident response and security operations workflow: l
 ## Contributing
 
 Most useful contributions:
-- **New attacker tool names** for Prefetch flagging (`$knownAttackerTools`)
-- **New C2 named pipe patterns** — Sliver, Havoc, Brute Ratel signatures
+- **New attacker tool names** — `prefetchTools` / `psOffensiveTools` in `iocs.json`
+- **New C2 named pipe patterns** — `c2PipePatterns` in `iocs.json` (Sliver, Havoc, Brute Ratel)
 - **Bug reports** on specific Windows versions or domain configurations
 - **False positives** — legitimate software triggering `Suspicious = True`
 

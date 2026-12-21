@@ -64,6 +64,10 @@
 .PARAMETER ApiKey
     abuse.ch Auth-Key for -HashLookup (free at https://auth.abuse.ch).
     Prefer $env:ABUSECH_AUTH_KEY so the key does not land in shell history.
+.PARAMETER IocFile
+    IOC lists (attacker tool names, offensive PowerShell tools, command-line and
+    named-pipe patterns, LOLBins). Default: iocs.json next to the script. Keep it
+    with the script; without it name-based checks are off and the run says so.
 .PARAMETER HashLookupLimit
     Max hashes sent with -HashLookup (default 300). Suspicious binaries go first.
     abuse.ch is queried at 1 request per second.
@@ -101,7 +105,8 @@ param(
     [switch]$HashLookup,   # ONLINE opt-in: MalwareBazaar + ThreatFox for collected SHA256
     [string]$ApiKey = $env:ABUSECH_AUTH_KEY,
     [ValidateRange(1,5000)]
-    [int]$HashLookupLimit = 300
+    [int]$HashLookupLimit = 300,
+    [string]$IocFile = $(Join-Path $(if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }) 'iocs.json')
 )
 
 Set-StrictMode -Version Latest
@@ -327,18 +332,70 @@ function Get-LnkTarget {
 # -------------------------------------------------------
 # DETECTION PATTERNS
 # -------------------------------------------------------
-$suspCmdPatterns = @(
-    '-encodedcommand', '-enc ', '-nop ', '-noprofile',
-    'frombase64string', 'downloadstring', 'downloadfile',
-    'iex ', 'invoke-expression', 'invoke-webrequest',
-    'bypass', 'certutil.*-decode', 'certutil.*-urlcache',
-    'bitsadmin.*/transfer', 'mshta.*http',
-    'regsvr32.*/u.*/s.*/i', 'rundll32.*javascript',
-    'wmic.*/node:', 'net.*user.*/add',
-    'net.*localgroup.*administrators',
-    'sc.*create.*binpath', 'schtasks.*/create',
-    'powershell.*-w.*hidden', 'start-process.*hidden'
-)
+
+# IOC lists live in iocs.json (see -IocFile): attacker tool names, offensive PowerShell
+# tools, command-line and named-pipe patterns. Keeping them as data lets you update
+# them without touching code, and keeps a script full of attacker tool names from
+# being mistaken for one by AMSI.
+function Get-IocItems {
+    param($Doc, [string]$Name)
+    $p = $Doc.PSObject.Properties[$Name]
+    if (-not $p -or $null -eq $p.Value) { return @() }
+    $ip = $p.Value.PSObject.Properties['items']
+    if (-not $ip -or $null -eq $ip.Value) { return @() }
+    return @($ip.Value)
+}
+function Test-IocRegex {
+    param([string[]]$Patterns, [string]$ListName)
+    foreach ($rx in $Patterns) {
+        if ([string]::IsNullOrWhiteSpace($rx)) { continue }
+        try { $null = [regex]::Match('', $rx); $rx }
+        catch { Write-Host "  [!] iocs.json $ListName : invalid regex skipped: $rx" -ForegroundColor Yellow }
+    }
+}
+function Import-IocFile {
+    param([string]$Path)
+    $r = [PSCustomObject]@{
+        Loaded = $false; Path = $Path; Version = ''; Error = ''
+        Prefetch = @(); PsTools = @(); CmdPatterns = @(); Pipes = @(); Lolbins = @()
+    }
+    if (-not (Test-Path -LiteralPath $Path)) { $r.Error = 'file not found'; return $r }
+    try {
+        $doc = ConvertFrom-Json -InputObject ([System.IO.File]::ReadAllText($Path))
+    } catch { $r.Error = "invalid JSON: $($_.Exception.Message)"; return $r }
+    $vp = $doc.PSObject.Properties['version']
+    $r.Version     = if ($vp) { "$($vp.Value)" } else { '' }
+    $r.Prefetch    = @(Test-IocRegex @(Get-IocItems $doc 'prefetchTools'   | ForEach-Object { "$_" }) 'prefetchTools')
+    $r.CmdPatterns = @(Test-IocRegex @(Get-IocItems $doc 'suspCmdPatterns' | ForEach-Object { "$_" }) 'suspCmdPatterns')
+    $r.Pipes       = @(Test-IocRegex @(Get-IocItems $doc 'c2PipePatterns'  | ForEach-Object { "$_" }) 'c2PipePatterns')
+    $r.Lolbins     = @(Get-IocItems $doc 'netLolbins' | ForEach-Object { "$_".ToLower() -replace '\.exe$','' } | Where-Object { $_ })
+    # Offensive PowerShell tools: literal names, matched as whole words
+    $r.PsTools = @(Get-IocItems $doc 'psOffensiveTools' | ForEach-Object {
+        $n = if ($_ -is [string]) { $_ } else { "$($_.PSObject.Properties['name'].Value)" }
+        $m = if ($_ -is [string]) { '' } else { $mp = $_.PSObject.Properties['mitre']; if ($mp) { "$($mp.Value)" } else { '' } }
+        if ($n) {
+            [PSCustomObject]@{
+                Name  = $n
+                Mitre = if ($m) { $m } else { 'T1059.001' }
+                Regex = [regex]::new('(?<![\w-])' + [regex]::Escape($n) + '(?!\w)', 'IgnoreCase')
+            }
+        }
+    })
+    $r.Loaded = $true
+    return $r
+}
+# First offensive PowerShell tool named in $Text, or $null
+function Find-OffensivePsTool {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $null }
+    foreach ($t in $iocs.PsTools) { if ($t.Regex.IsMatch($Text)) { return $t } }
+    return $null
+}
+
+$iocs = Import-IocFile $IocFile
+$suspCmdPatterns    = $iocs.CmdPatterns
+$c2PipePatterns     = $iocs.Pipes
+$knownAttackerTools = $iocs.Prefetch
 
 $hiRiskDirs = @(
     "$env:TEMP\", "$env:APPDATA\", "$env:LOCALAPPDATA\Temp\",
@@ -346,17 +403,10 @@ $hiRiskDirs = @(
     'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\'
 )
 
-# Named pipe patterns - known C2 frameworks
-# NOTE: mojo.* and chrome.* = Chromium IPC - excluded (false positive)
-$c2PipePatterns = @(
-    'msagent_', 'postex_', 'msse-', 'status_[0-9]',
-    'ntsvcs[0-9]', 'wkssvc[0-9]', 'isapi[0-9]', 'netsvc[0-9]',
-    'gecko[0-9]', 'PSHost\.[0-9]+\.[0-9]+\.',
-    'MSSE-[0-9]+-server', 'postex_ssh_[0-9]+'
-)
 
 # Network risk scoring (merged from ZavetSec-NetworkConnections v1.x)
-# LOLBins that have no business opening network connections on their own
+# LOLBins that have no business opening network connections on their own.
+# Built-in default; netLolbins in iocs.json replaces it.
 $netLolbins = @(
     'certutil','bitsadmin','mshta','wscript','cscript','regsvr32',
     'rundll32','msiexec','powershell','powershell_ise','pwsh','cmd','wmic','odbcconf','pcalua',
@@ -366,6 +416,7 @@ $netLolbins = @(
     'dnscmd','esentutl','forfiles','hh','infdefaultinstall','makecab',
     'schtasks','bcdedit','regasm','regsvcs','installutil','msbuild','curl','wget'
 )
+if ($iocs.Lolbins.Count -gt 0) { $netLolbins = $iocs.Lolbins }
 # Ports typical for C2 frameworks, reverse shells and Tor
 $netSuspPorts = @(1337,4444,4445,5555,6666,6667,6668,6669,7777,8888,
                   9001,9002,9050,9051,9150,31337,12345,54321,1234,65535)
@@ -542,28 +593,6 @@ function Get-GeoIpBatch {
     return $result
 }
 
-# Known attacker tools flagged in Prefetch automatically.
-# Prefetch only records executables, so PowerShell script modules and Linux
-# tools can never match here and are deliberately not listed.
-$knownAttackerTools = @(
-    'MIMIKATZ', 'MIMI', 'PROCDUMP', 'PROCESSHACKER', 'PCHUNTER',
-    'WCESVR', 'GSECDUMP', 'FGDUMP', 'PWDUMP', 'XORDUMP',
-    'PSEXEC', 'PSEXESVC', 'PAEXEC', 'REMCOM', 'CRACKMAPEXEC',
-    'COBALT', 'BEACON', 'COBALTSTRIKE', 'CS_BEACON',
-    'METERPRETER', 'METASPLOIT', 'MSFRPC',
-    'NMAP', 'MASSCAN', 'ZMAP', 'ANGRYIPSCAN', 'RUSTSCAN',
-    'NETCAT', 'NC64', 'NCAT', 'SOCAT',
-    'REGEORG', 'CHISEL', 'LIGOLO', 'FRPC', 'GOPROXY',
-    'RUBEUS', 'KEKEO', 'IMPACKET', 'SECRETSDUMP',
-    'LAZAGNE', 'NIRSOFT', 'WEBBROWSERPASSVIEW', 'CREDENTIALSFILEVIEW',
-    'NBTSCAN', 'BLOODHOUND', 'SHARPHOUND', 'ADRECON',
-    'RCLONE', 'MEGACMD', 'WINSCP', 'FILEZILLA',
-    'TIGHTVNC', 'ULTRAVNC', 'REALVNC', 'ANYDESK',
-    'ADVANCED_IP_SCANNER', 'SOFTPERFECT',
-    'ADEXPLORER', 'LDAPADMIN',
-    'CERTUTIL', 'MSHTA', 'REGSVR32', 'INSTALLUTIL', 'REGASM',
-    'SEATBELT', 'WINPEAS'
-)
 
 # -------------------------------------------------------
 # THREAT INTEL (merged from Invoke-MBHashCheck v2.1) - used only with -HashLookup
@@ -712,6 +741,13 @@ Write-Host "    [>] User     : $($env:USERNAME)" -ForegroundColor Green
 Write-Host "    [>] Output   : $OutputDir" -ForegroundColor Green
 Write-Host "    [>] Started  : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -ForegroundColor Green
 Write-Host ''
+if ($iocs.Loaded) {
+    Write-Host "    [>] IOCs     : $(Split-Path $iocs.Path -Leaf) v$($iocs.Version) (tools=$($iocs.Prefetch.Count) ps=$($iocs.PsTools.Count) cmd=$($iocs.CmdPatterns.Count) pipes=$($iocs.Pipes.Count))" -ForegroundColor Green
+} else {
+    Write-Host "    [!] IOCs     : $($iocs.Path) - $($iocs.Error)" -ForegroundColor Red
+    Write-Host '        Name-based checks (attacker tools, cmdline and pipe patterns) are OFF.' -ForegroundColor Red
+    Write-Host '        Put iocs.json next to the script or pass -IocFile <path>.' -ForegroundColor Red
+}
 Write-Host '    [!] Run as Administrator for full artifact coverage' -ForegroundColor Yellow
 Write-Host ''
 
@@ -852,6 +888,14 @@ $procData = foreach ($p in ($wmiProcs | Sort-Object ProcessId)) {
         $isSusp     = $true
         $suspReason = "Signature anomaly: $sigSt"
         $mitre      = 'T1036.001'
+    }
+    $psTool = Find-OffensivePsTool $cmdLine
+    if ($psTool) {
+        $isSusp     = $true
+        $suspReason = "Offensive PowerShell tool in command line: $($psTool.Name)"
+        $mitre      = $psTool.Mitre
+        Add-Highlight 'Processes' 'CRITICAL' "Offensive PowerShell tool running: $($psTool.Name) in $($p.Name) PID=$($p.ProcessId)" `
+            "CMD=$(if ($cmdLine.Length -gt 200) { $cmdLine.Substring(0,200) } else { $cmdLine })" $psTool.Mitre
     }
     if (-not $isSusp -and $cmdLine) {
         foreach ($pat in $suspCmdPatterns) {
@@ -1660,6 +1704,12 @@ Get-ChildItem 'C:\Users' -Directory -EA SilentlyContinue | ForEach-Object {
         $content | Out-File -FilePath "$triageRoot\Users\ps_history_$safe.txt" -Encoding UTF8 -Force
         $psHistCount++
         foreach ($line in $content) {
+            $psTool = Find-OffensivePsTool $line
+            if ($psTool) {
+                $lineShort = if ($line.Length -gt 100) { $line.Substring(0,100) } else { $line }
+                Add-Highlight 'PowerShell' 'CRITICAL' "Offensive PowerShell tool in history [$($_.Name)]: $($psTool.Name)" "Line=$lineShort" $psTool.Mitre
+                continue
+            }
             foreach ($pat in $suspCmdPatterns) {
                 if ($line -match $pat) {
                     $lineShort = if ($line.Length -gt 100) { $line.Substring(0,100) } else { $line }
@@ -1700,7 +1750,21 @@ $csvEventCount = 0
 foreach ($spec in $logSpecs) {
     try {
         $filter = @{ LogName=$spec.Name; Id=$spec.IDs; StartTime=$startTime }
-        $evts   = Get-WinEvent -FilterHashtable $filter -MaxEvents $EventLogCount -EA Stop |
+        $rawEv  = @(Get-WinEvent -FilterHashtable $filter -MaxEvents $EventLogCount -EA Stop)
+        # Script block logging (4104) keeps the code that actually ran - full text, before truncation
+        if ($spec.Name -eq 'Microsoft-Windows-PowerShell/Operational' -and $iocs.PsTools.Count -gt 0) {
+            $sbHits = @{}
+            foreach ($ev in $rawEv) {
+                if ($ev.Id -ne 4104 -or $null -eq $ev.Message) { continue }
+                $psTool = Find-OffensivePsTool ([string]$ev.Message)
+                if ($psTool -and -not $sbHits.ContainsKey($psTool.Name)) {
+                    $sbHits[$psTool.Name] = $true
+                    Add-Highlight 'PowerShell' 'CRITICAL' "Offensive PowerShell tool executed (4104 script block): $($psTool.Name)" `
+                        "First seen in log=$($ev.TimeCreated) ProcessId=$($ev.ProcessId)" $psTool.Mitre
+                }
+            }
+        }
+        $evts   = $rawEv |
             Select-Object TimeCreated, Id, LevelDisplayName, ProviderName,
                 @{N='Message';E={
                     # $_.Message can be $null (event with no message template / missing
@@ -2651,6 +2715,12 @@ $meta = [ordered]@{
     Mode           = $Mode
     EventLogDays   = $DaysBack
     RiskLevel      = $riskLevel
+    IocFile        = [ordered]@{
+        Path    = $iocs.Path
+        Loaded  = $iocs.Loaded
+        Version = $iocs.Version
+        Error   = $iocs.Error
+    }
     OnlineLookups  = [ordered]@{
         GeoIP      = [bool]$GeoIP
         HashLookup = [bool]($HashLookup -and $intelResults.Count -gt 0)
@@ -3342,6 +3412,7 @@ td.warn { color:var(--yellow); }
     <div class="meta-item">ADMIN <span>$isAdmin</span></div>
     <div class="meta-item">OPERATOR <span>$($sysInfo.CollectedBy)</span></div>
     <div class="meta-item">ONLINE <span>$onlineTxt</span></div>
+    <div class="meta-item">IOCS <span>$(if ($iocs.Loaded) { "v$($iocs.Version)" } else { 'MISSING - name checks off' })</span></div>
   </div>
 </div>
 

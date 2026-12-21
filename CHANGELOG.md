@@ -24,7 +24,12 @@ Two tools merged in, so one run answers "what is this host talking to, and is an
 - Report: Risk column with colour, Flagged and DNS Cache tabs, Threat Intel section, `ONLINE` flag in the header; MITRE links no longer carry a trailing space.
 - `triage_metadata.json`: `OnlineLookups` records what left the host.
 - Nothing leaves the host by default.
-- Prefetch tool list: removed entries that can never match a Prefetch file (PowerShell modules PowerView, PowerUp, Invoke-Mimikatz, Invoke-Obfuscation; Linux-only LinPEAS). They also tripped Microsoft Defender AMSI (`Trojan:PowerShell/PSAttackTool.A`) on the whole script.
+
+### IOC lists moved to `iocs.json`
+- Attacker tool names (Prefetch), command-line patterns, named-pipe patterns and LOLBins are now data in `iocs.json` next to the script (`-IocFile` to override). Update them without touching code.
+- New `psOffensiveTools` list (36 entries with MITRE IDs): matched as whole words in PowerShell history, process command lines and 4104 script block logs. Each hit is CRITICAL.
+- Missing or broken file: name-based checks off, shown in the banner, the report header and `triage_metadata.json`; invalid regexes are skipped with a warning.
+- Side effect: Microsoft Defender AMSI no longer blocks the script as `Trojan:PowerShell/PSAttackTool.A` because of the tool names it searches for.
 
 ## 1.4
 - Per-path SHA256 / Authenticode caching (large speed-up on busy hosts).

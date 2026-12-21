@@ -357,7 +357,7 @@ function Import-IocFile {
     param([string]$Path)
     $r = [PSCustomObject]@{
         Loaded = $false; Path = $Path; Version = ''; Error = ''
-        Prefetch = @(); PsTools = @(); CmdPatterns = @(); Pipes = @(); Lolbins = @()
+        Prefetch = @(); PsTools = @(); CmdPatterns = @(); WeakCmdPatterns = @(); Pipes = @(); Lolbins = @(); BitsTrusted = @()
     }
     if (-not (Test-Path -LiteralPath $Path)) { $r.Error = 'file not found'; return $r }
     try {
@@ -367,6 +367,8 @@ function Import-IocFile {
     $r.Version     = if ($vp) { "$($vp.Value)" } else { '' }
     $r.Prefetch    = @(Test-IocRegex @(Get-IocItems $doc 'prefetchTools'   | ForEach-Object { "$_" }) 'prefetchTools')
     $r.CmdPatterns = @(Test-IocRegex @(Get-IocItems $doc 'suspCmdPatterns' | ForEach-Object { "$_" }) 'suspCmdPatterns')
+    $r.WeakCmdPatterns = @(Test-IocRegex @(Get-IocItems $doc 'weakCmdPatterns' | ForEach-Object { "$_" }) 'weakCmdPatterns')
+    $r.BitsTrusted = @(Get-IocItems $doc 'bitsTrustedHosts' | ForEach-Object { "$_".ToLower().Trim('.') } | Where-Object { $_ })
     $r.Pipes       = @(Test-IocRegex @(Get-IocItems $doc 'c2PipePatterns'  | ForEach-Object { "$_" }) 'c2PipePatterns')
     $r.Lolbins     = @(Get-IocItems $doc 'netLolbins' | ForEach-Object { "$_".ToLower() -replace '\.exe$','' } | Where-Object { $_ })
     # Offensive PowerShell tools: literal names, matched as whole words
@@ -393,7 +395,12 @@ function Find-OffensivePsTool {
 }
 
 $iocs = Import-IocFile $IocFile
-$suspCmdPatterns    = $iocs.CmdPatterns
+# Strong + weak together for command lines, service paths and task actions (as before);
+# PowerShell history scores them separately (HIGH / MEDIUM), since admins type the weak ones daily.
+$strongCmdPatterns  = $iocs.CmdPatterns
+$weakCmdPatterns    = $iocs.WeakCmdPatterns
+$suspCmdPatterns    = @($strongCmdPatterns) + @($weakCmdPatterns)
+$bitsTrustedHosts   = if ($iocs.BitsTrusted.Count -gt 0) { $iocs.BitsTrusted } else { @('microsoft.com','windowsupdate.com','google.com','gvt1.com') }
 $c2PipePatterns     = $iocs.Pipes
 $knownAttackerTools = $iocs.Prefetch
 
@@ -970,10 +977,11 @@ $procData = foreach ($p in ($wmiProcs | Sort-Object ProcessId)) {
     }
 }
 
+$procData = @($procData)
 Save-Csv  "$triageRoot\Processes\processes.csv"  $procData
 Save-Json "$triageRoot\Processes\processes.json" ($procData | Select-Object -First 300)
 
-$suspCount = ($procData | Where-Object { $_.Suspicious }).Count
+$suspCount = @($procData | Where-Object { $_.Suspicious }).Count
 Write-OK "Processes=$($procData.Count) | Suspicious=$suspCount"
 
 # -------------------------------------------------------
@@ -1415,7 +1423,17 @@ foreach ($base in @('HKCU:\SOFTWARE\Classes\CLSID','HKCU:\SOFTWARE\Classes\Wow64
                 if ($isSusp) {
                     $comHijackSusp++
                     if ($comHijackSusp -le 5) {
-                        Add-Highlight 'Persistence' 'HIGH' "COM hijack HKCU: $clsid -> $dll" "Path=$ip" 'T1546.015'
+                        # Per-user installs (Python launcher, OneDrive, Teams) register signed DLLs
+                        # here: MEDIUM. Unsigned, broken signature or missing file: HIGH.
+                        $dllPath = $dllExpanded.Trim('"')
+                        $sev = 'HIGH'; $why = 'unsigned or invalid signature'
+                        if (-not (Test-Path -LiteralPath $dllPath -PathType Leaf)) {
+                            $why = 'DLL file missing (planted entry or leftover)'
+                        } else {
+                            $si = Get-FileSigInfo $dllPath
+                            if ($si.Status -eq 'Valid') { $sev = 'MEDIUM'; $why = "signed: $($si.Publisher)" }
+                        }
+                        Add-Highlight 'Persistence' $sev "COM hijack HKCU: $clsid -> $dll" "Path=$ip | $why" 'T1546.015'
                     }
                 }
             }
@@ -1570,6 +1588,7 @@ $services = Get-WmiObject Win32_Service | ForEach-Object {
         Suspicious  = $isSusp
     }
 }
+$services = @($services)
 Save-Csv "$triageRoot\Persistence\services.csv" $services
 
 $wmiFilters   = @(Get-WmiObject -Namespace 'root\subscription' -Class '__EventFilter'   -EA SilentlyContinue)
@@ -1710,12 +1729,14 @@ Get-ChildItem 'C:\Users' -Directory -EA SilentlyContinue | ForEach-Object {
                 Add-Highlight 'PowerShell' 'CRITICAL' "Offensive PowerShell tool in history [$($_.Name)]: $($psTool.Name)" "Line=$lineShort" $psTool.Mitre
                 continue
             }
-            foreach ($pat in $suspCmdPatterns) {
-                if ($line -match $pat) {
-                    $lineShort = if ($line.Length -gt 100) { $line.Substring(0,100) } else { $line }
-                    Add-Highlight 'PowerShell' 'HIGH' "Suspicious PS history [$($_.Name)]: $lineShort" "Pattern=$pat" 'T1059.001'
-                    break
-                }
+            $hit = $null; $sev = 'HIGH'
+            foreach ($pat in $strongCmdPatterns) { if ($line -match $pat) { $hit = $pat; break } }
+            if (-not $hit) {
+                foreach ($pat in $weakCmdPatterns) { if ($line -match $pat) { $hit = $pat; $sev = 'MEDIUM'; break } }
+            }
+            if ($hit) {
+                $lineShort = if ($line.Length -gt 100) { $line.Substring(0,100) } else { $line }
+                Add-Highlight 'PowerShell' $sev "Suspicious PS history [$($_.Name)]: $lineShort" "Pattern=$hit" 'T1059.001'
             }
         }
     }
@@ -1852,7 +1873,7 @@ if (Test-Path $pfPath) {
             })
         }
         $pfList | Export-Csv -Path "$triageRoot\Forensics\prefetch.csv" -NoTypeInformation -Encoding UTF8 -Force
-        $threatCount = ($pfList | Where-Object { $_.KnownThreat }).Count
+        $threatCount = @($pfList | Where-Object { $_.KnownThreat }).Count
         Write-OK "Prefetch=$($pfList.Count) entries | Known threats=$threatCount"
     } else {
         Write-Warn "Prefetch: folder exists but no .pf files readable"
@@ -1894,7 +1915,7 @@ Get-ChildItem 'C:\Users' -Directory -EA SilentlyContinue | ForEach-Object {
     }
 }
 Save-Csv "$triageRoot\Forensics\lnk_recent.csv" $allLnk
-Write-OK "LNK=$($allLnk.Count) | Suspicious=$(($allLnk | Where-Object {$_.Suspicious}).Count)"
+Write-OK "LNK=$($allLnk.Count) | Suspicious=$(@($allLnk | Where-Object {$_.Suspicious}).Count)"
 
 # -------------------------------------------------------
 # 10. REGISTRY FORENSICS
@@ -2460,9 +2481,19 @@ try {
             $fileUrl = if ($files) { ($files | Select-Object -ExpandProperty RemoteName -EA SilentlyContinue) -join '; ' } else { '' }
             $fileDst = if ($files) { ($files | Select-Object -ExpandProperty LocalName  -EA SilentlyContinue) -join '; ' } else { '' }
         } catch {}
+        # Trust is decided on the parsed host, not on a substring of the whole URL
+        # (http://evil.tld/microsoft/update must not pass). A trusted updater writing
+        # to its own Temp folder is normal; anything else to Temp/AppData is not.
+        $untrusted = @()
+        foreach ($u in @($fileUrl -split ';\s*' | Where-Object { $_ })) {
+            $h = try { ([Uri]$u.Trim()).Host.ToLower() } catch { '' }
+            $ok = $false
+            foreach ($t in $bitsTrustedHosts) { if ($h -eq $t -or $h.EndsWith(".$t")) { $ok = $true; break } }
+            if (-not $ok) { $untrusted += $u }
+        }
         $isSusp = $false
-        if ($fileUrl -and $fileUrl -notmatch '(microsoft|windows|update|msftconnecttest)') { $isSusp = $true }
-        if ($fileDst -and $fileDst -match '(Temp|AppData|ProgramData|Public)')             { $isSusp = $true }
+        if ($untrusted.Count -gt 0) { $isSusp = $true }
+        if (-not $fileUrl -and $fileDst -and $fileDst -match '(Temp|AppData|ProgramData|Public)') { $isSusp = $true }
         if ($isSusp) {
             Add-Highlight 'Forensics' 'HIGH' "Suspicious BITS job: $($job.DisplayName)" "URL=$fileUrl Dst=$fileDst" 'T1197'
         }
@@ -2477,6 +2508,7 @@ try {
             Suspicious= $isSusp
         }
     }
+    $bitsJobs = @($bitsJobs)
     if ($bitsJobs.Count -gt 0) { Save-Csv "$triageRoot\Forensics\bits_jobs.csv" $bitsJobs }
     Write-OK "BITS jobs=$($bitsJobs.Count)"
 } catch {
@@ -2561,7 +2593,7 @@ if ($hashMap.Count -gt 0) {
         Sort-Object @{E={switch($_.Suspicious){$true{0}default{1}}}}, SHA256 |
         Export-Csv -Path "$triageRoot\Forensics\hashes.csv" -NoTypeInformation -Encoding ASCII -Force
 
-    $suspHashes = ($hashMap.Values | Where-Object { $_.Suspicious }).Count
+    $suspHashes = @($hashMap.Values | Where-Object { $_.Suspicious }).Count
     Write-OK "Hash export: $($hashMap.Count) unique hashes | Suspicious=$suspHashes -> Forensics\hashes.txt + hashes.csv"
 } else {
     Write-Info "Hash export: no valid SHA256 hashes collected"
@@ -2677,9 +2709,9 @@ Save-Csv "$triageRoot\Forensics\threatfox_iocs.csv" $tfIocs
 Write-Phase 'Metadata & File Manifest'
 
 $duration = ((Get-Date) - $global:StartTime).ToString("m'm 's's'")
-$critHL   = ($global:Highlights | Where-Object { $_.Severity -eq 'CRITICAL' }).Count
-$highHL   = ($global:Highlights | Where-Object { $_.Severity -eq 'HIGH'     }).Count
-$medHL    = ($global:Highlights | Where-Object { $_.Severity -eq 'MEDIUM'   }).Count
+$critHL   = @($global:Highlights | Where-Object { $_.Severity -eq 'CRITICAL' }).Count
+$highHL   = @($global:Highlights | Where-Object { $_.Severity -eq 'HIGH'     }).Count
+$medHL    = @($global:Highlights | Where-Object { $_.Severity -eq 'MEDIUM'   }).Count
 $totalHL  = $global:Highlights.Count
 
 $riskLevel = if     ($critHL -gt 0)                   { 'CRITICAL' }
@@ -2696,6 +2728,7 @@ $manifest = Get-ChildItem -Path $triageRoot -Recurse -File -EA SilentlyContinue 
             SizeMB = [Math]::Round($_.Length / 1MB, 3)
         }
     }
+$manifest = @($manifest)
 $manifestTotal = if ($manifest) {
     [Math]::Round(($manifest | Measure-Object SizeKB -Sum).Sum / 1024, 2)
 } else { 0 }
@@ -2855,13 +2888,15 @@ $diskInfo = Get-WmiObject Win32_LogicalDisk -EA SilentlyContinue |
 $suspProcs = $procData | Where-Object { $_.Suspicious } |
     Select-Object PID, PPID, Name, Path, SuspReason, Mitre, SHA256, Signature
 
+$suspProcs = @($suspProcs)
 # Top highlights
 $topHL = $global:Highlights | Sort-Object @{E={switch($_.Severity){'CRITICAL'{0}'HIGH'{1}'MEDIUM'{2}default{3}}}} |
     Select-Object -First 50
 
+$topHL = @($topHL)
 # Network summary stats
 $extEstab  = $extConns.Count
-$listenCnt = ($netConns | Where-Object { $_.State -eq 'Listen' }).Count
+$listenCnt = @($netConns | Where-Object { $_.State -eq 'Listen' }).Count
 $udpCnt    = if ($udpConns) { @($udpConns).Count } else { 0 }
 
 
@@ -2871,12 +2906,13 @@ $mitreList = $global:Highlights | Where-Object { $_.Mitre } |
         [PSCustomObject]@{ Technique=$_.Name; Count=$_.Count; Examples=(($_.Group | Select-Object -First 2 | ForEach-Object {$_.Description}) -join ' | ') }
     }
 
+$mitreList = @($mitreList)
 # Build HTML highlight badges
 $hlBadges = ($global:Highlights | Group-Object Category | Sort-Object Name | ForEach-Object {
     $cat   = $_.Name
-    $cCrit = ($_.Group | Where-Object {$_.Severity -eq 'CRITICAL'}).Count
-    $cHigh = ($_.Group | Where-Object {$_.Severity -eq 'HIGH'}).Count
-    $cMed  = ($_.Group | Where-Object {$_.Severity -eq 'MEDIUM'}).Count
+    $cCrit = @($_.Group | Where-Object {$_.Severity -eq 'CRITICAL'}).Count
+    $cHigh = @($_.Group | Where-Object {$_.Severity -eq 'HIGH'}).Count
+    $cMed  = @($_.Group | Where-Object {$_.Severity -eq 'MEDIUM'}).Count
     "<div class='cat-badge'><span class='cat-name'>$cat</span>" +
     $(if($cCrit -gt 0){"<span class='sev-crit'>CRIT:$cCrit</span>"}else{''}) +
     $(if($cHigh -gt 0){"<span class='sev-high'>HIGH:$cHigh</span>"}else{''}) +

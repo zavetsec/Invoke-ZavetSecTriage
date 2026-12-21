@@ -228,19 +228,13 @@
     ]
   },
   "suspCmdPatterns": {
-    "_match": "regex against command lines, service paths, task actions, PowerShell history",
+    "_match": "regex, strong signal: HIGH in PowerShell history; also used for command lines, service paths and task actions",
     "items": [
       "-encodedcommand",
       "-enc ",
-      "-nop ",
-      "-noprofile",
       "frombase64string",
-      "downloadstring",
-      "downloadfile",
-      "iex ",
+      "(^|[^\\w-])iex(\\s|\\()",
       "invoke-expression",
-      "invoke-webrequest",
-      "bypass",
       "certutil.*-decode",
       "certutil.*-urlcache",
       "bitsadmin.*/transfer",
@@ -251,13 +245,24 @@
       "net.*user.*/add",
       "net.*localgroup.*administrators",
       "sc.*create.*binpath",
-      "schtasks.*/create",
       "powershell.*-w.*hidden",
       "start-process.*hidden"
     ]
   },
+  "weakCmdPatterns": {
+    "_match": "regex, common in admin work too: MEDIUM in PowerShell history; HIGH in service paths and task actions, where they are rare",
+    "items": [
+      "-nop ",
+      "-noprofile",
+      "bypass",
+      "invoke-webrequest",
+      "downloadfile",
+      "downloadstring",
+      "schtasks.*/create"
+    ]
+  },
   "c2PipePatterns": {
-    "_match": "regex against named pipe names (Chromium mojo.* / chrome.* IPC pipes are excluded on purpose)",
+    "_match": "regex against named pipe names. Chromium mojo.* / chrome.* IPC pipes are excluded on purpose. PSHost.* is flagged only when the host process is not powershell / pwsh / powershell_ise (= PowerShell loaded into another process)",
     "items": [
       "msagent_",
       "postex_",
@@ -268,7 +273,7 @@
       "isapi[0-9]",
       "netsvc[0-9]",
       "gecko[0-9]",
-      "PSHost\\.[0-9]+\\.[0-9]+\\.",
+      "PSHost\\.[0-9]+\\.[0-9]+\\.[^.]+\\.(?!(powershell|pwsh|powershell_ise)$)",
       "MSSE-[0-9]+-server",
       "postex_ssh_[0-9]+"
     ]
@@ -321,6 +326,20 @@
       "msbuild",
       "curl",
       "wget"
+    ]
+  },
+  "bitsTrustedHosts": {
+    "_match": "host suffixes of BITS downloads that are normal (Windows Update, Edge, Office, Google updaters). Matched against the parsed URL host, not the whole URL",
+    "items": [
+      "microsoft.com",
+      "windowsupdate.com",
+      "msedge.net",
+      "office.net",
+      "office.com",
+      "msftconnecttest.com",
+      "google.com",
+      "gvt1.com",
+      "googleapis.com"
     ]
   }
 }

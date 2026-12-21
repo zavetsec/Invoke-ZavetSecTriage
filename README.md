@@ -288,9 +288,11 @@ All name and pattern indicators are data, not code. Edit the file, re-run, done.
 |---|---|---|
 | `prefetchTools` (72) | Prefetch executable names, regex | CRITICAL — attacker tool executed |
 | `psOffensiveTools` (36, each with a MITRE ID) | PowerShell history, process command lines, **4104 script block logs** — whole-word, case-insensitive | CRITICAL — offensive PowerShell tooling typed, running or executed |
-| `suspCmdPatterns` (24) | command lines, service paths, task actions, PowerShell history, regex | HIGH |
-| `c2PipePatterns` (12) | named pipe names, regex | CRITICAL |
+| `suspCmdPatterns` (17) | command lines, service paths, task actions, PowerShell history, regex — strong signals (`-enc`, `FromBase64String`, `iex`, `-w hidden`, `net user /add`…) | HIGH |
+| `weakCmdPatterns` (7) | same places — common in admin work (`Bypass`, `-NoProfile`, `Invoke-WebRequest`, `DownloadString`…) | MEDIUM in PowerShell history, HIGH in services / tasks |
+| `c2PipePatterns` (12) | named pipe names, regex. `PSHost.*` only when the host is **not** powershell / pwsh — i.e. PowerShell loaded inside another process | CRITICAL |
 | `netLolbins` (45) | process names with network activity | network risk score |
+| `bitsTrustedHosts` (9) | parsed host of BITS download URLs (Windows Update, Edge, Office, Google) | allowlist |
 
 Invalid regexes are skipped with a warning; a missing or broken file switches name-based checks off and is shown in the banner, the report header (`IOCS`) and `triage_metadata.json`.
 

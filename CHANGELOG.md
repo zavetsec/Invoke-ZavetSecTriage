@@ -25,6 +25,13 @@ Two tools merged in, so one run answers "what is this host talking to, and is an
 - `triage_metadata.json`: `OnlineLookups` records what left the host.
 - Nothing leaves the host by default.
 
+### Fixes from the first real-host run
+- **Risk level and counters were wrong on Windows PowerShell 5.1** (also in 1.4): under StrictMode `.Count` on a single result or on nothing throws, so CRITICAL / MEDIUM totals, per-category badges, the suspicious-process count and tab stayed empty, and a host with a CRITICAL finding was rated HIGH. All such counts now go through `@()`.
+- Named pipe `PSHost.<time>.<pid>.<appdomain>.powershell` is created by every PowerShell window and was reported as CRITICAL C2. Now only flagged when the host is not powershell / pwsh / powershell_ise (unmanaged PowerShell inside another process, the real indicator).
+- PowerShell history: admin-common patterns (`Bypass`, `-NoProfile`, `Invoke-WebRequest`, `DownloadString`, `DownloadFile`, `schtasks /create`) are now MEDIUM (`weakCmdPatterns`); strong ones stay HIGH. `iex` now also matches `IEX(`.
+- BITS: trust is decided on the parsed URL host (`bitsTrustedHosts`), so Edge / Windows Update jobs writing to their own Temp folder are no longer HIGH, and `http://evil.tld/microsoft/...` no longer passes as trusted.
+- COM hijack in HKCU: signed DLL (per-user Python, OneDrive, Teams) is MEDIUM with the signer shown; unsigned, broken signature or missing file stays HIGH.
+
 ### IOC lists moved to `iocs.json`
 - Attacker tool names (Prefetch), command-line patterns, named-pipe patterns and LOLBins are now data in `iocs.json` next to the script (`-IocFile` to override). Update them without touching code.
 - New `psOffensiveTools` list (36 entries with MITRE IDs): matched as whole words in PowerShell history, process command lines and 4104 script block logs. Each hit is CRITICAL.

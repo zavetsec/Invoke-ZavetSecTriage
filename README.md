@@ -9,14 +9,16 @@
 [![Requires](https://img.shields.io/badge/Requires-Administrator-critical)](.)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen)](.)
 [![License](https://img.shields.io/badge/License-MIT-30d158)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-1.4-ff6b00)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-1.5-ff6b00)](CHANGELOG.md)
 [![lint](https://github.com/zavetsec/Invoke-ZavetSecTriage/actions/workflows/lint.yml/badge.svg)](https://github.com/zavetsec/Invoke-ZavetSecTriage/actions/workflows/lint.yml)
 
 </div>
 
 ---
 
-> **TL;DR** — Drop the script on a Windows host, run as Administrator. **3–5 minutes. ~20 MB ZIP. One HTML report. Fast initial decision.** No setup. No internet. No dependencies. No persistent footprint.
+> **TL;DR** — Drop the script on a Windows host, run as Administrator. **3–5 minutes. ~20 MB ZIP. One HTML report. Fast initial decision.** No setup. No internet by default. No dependencies. No persistent footprint.
+>
+> **New in 1.5:** [ZavetSec-NetworkConnections](https://github.com/zavetsec/ZavetSec-NetworkConnections) and [Invoke-MBHashCheck](https://github.com/zavetsec/Invoke-MBHashCheck) are now part of this script. Every connection gets a risk score with process context, the DNS cache is checked for DGA and tunnelling, and `-HashLookup` checks every collected binary against MalwareBazaar + ThreatFox and matches the C2 it finds against live connections. One run, one report.
 >
 > *Designed for the first 5 minutes of an incident — not the full investigation.*
 
@@ -64,7 +66,7 @@ That's what this tool is for.
 iwr https://raw.githubusercontent.com/zavetsec/Invoke-ZavetSecTriage/main/Invoke-ZavetSecTriage.ps1 `
     -OutFile "$env:TEMP\triage.ps1"
 
-# Compare output with the published hash in CHECKSUMS.txt before proceeding
+# Compare with CHECKSUMS.txt in the repo (CI fails if it is out of date)
 Get-FileHash "$env:TEMP\triage.ps1" -Algorithm SHA256
 
 & "$env:TEMP\triage.ps1"
@@ -83,6 +85,10 @@ Get-FileHash "$env:TEMP\triage.ps1" -Algorithm SHA256
 # LITE mode — skip raw EVTX copy for a smaller, faster archive
 .\Invoke-ZavetSecTriage.ps1 -Mode LITE
 
+# ONLINE enrichment (opt-in): MalwareBazaar + ThreatFox for every binary, GeoIP for remote IPs
+$env:ABUSECH_AUTH_KEY = '<free key from auth.abuse.ch>'   # keeps the key out of shell history
+.\Invoke-ZavetSecTriage.ps1 -HashLookup -GeoIP
+
 # Remote via PsExec — runs as SYSTEM, no interaction required
 psexec \\TARGET -s -d powershell.exe -NonInteractive -WindowStyle Hidden `
     -ExecutionPolicy Bypass -File "\\share\Invoke-ZavetSecTriage.ps1" `
@@ -99,7 +105,13 @@ Output: `TRG_<hostname>_<timestamp>.zip` in the specified directory.
 |---|---|---|
 | `-OutputDir <path>` | script directory | Where to write the ZIP |
 | `-Mode <LITE\|FULL>` | `FULL` | `FULL` copies all raw `.evtx` logs; `LITE` skips them for a smaller, faster archive |
-| `-SkipHashing` | off | Skip SHA256 + Authenticode on process/service binaries for an instant snapshot when speed matters more than integrity verification |
+| `-SkipHashing` | off | Skip SHA256 + Authenticode on process/service binaries for an instant snapshot when speed matters more than integrity verification. Disables `-HashLookup` |
+| `-HashLookup` | off | **Online.** Send the SHA256 of every collected process/service binary to MalwareBazaar (abuse.ch, HTTPS). Hits are enriched from ThreatFox; their C2 IPs/domains are matched against live connections and the DNS cache. Only hashes leave the host, never files |
+| `-ApiKey <key>` | `$env:ABUSECH_AUTH_KEY` | Free abuse.ch Auth-Key for `-HashLookup` ([auth.abuse.ch](https://auth.abuse.ch)). Prefer the environment variable |
+| `-HashLookupLimit <n>` | `300` | Max hashes sent; suspicious binaries go first. abuse.ch is queried at ~1 request per second, so 300 hashes ≈ 5 minutes |
+| `-GeoIP` | off | **Online.** Send public remote IPs to ip-api.com (**plain HTTP**, no key) for country / ISP / hosting. A SUSPICIOUS connection to a hosting/VPS network becomes ALERT. Avoid on a host where the attacker may watch the network |
+
+Nothing leaves the host unless you pass `-HashLookup` or `-GeoIP`. The report header (`ONLINE`) and `triage_metadata.json` (`OnlineLookups`) record which of them ran.
 
 <img width="955" height="494" alt="image" src="https://github.com/user-attachments/assets/9768cd2e-62ea-48f3-8f7e-59a3fc7d6302" />
 
@@ -114,9 +126,11 @@ TRG_HOSTNAME_20260319_091103.zip
 ├── Processes\
 │   └── processes.csv               ← SHA256, signature, Suspicious column
 ├── Network\
-│   ├── tcp_connections.csv         ← IsExternal flag, ProcessPath
+│   ├── tcp_connections.csv         ← Risk + reason, process, publisher, parent, cmdline, Geo*
+│   ├── connections_flagged.csv     ← only ALERT / SUSPICIOUS sockets
+│   ├── udp_endpoints.csv
 │   ├── named_pipes.csv             ← OwnerPID + C2 pattern matches
-│   └── dns_cache.csv
+│   └── dns_cache.csv               ← entropy + DGA / tunnel verdict
 ├── Persistence\
 │   ├── autoruns.csv                ← Run keys, Winlogon, IFEO, COM…
 │   ├── scheduled_tasks.csv
@@ -129,7 +143,9 @@ TRG_HOSTNAME_20260319_091103.zip
 │   └── *.evtx                      ← raw copies for Chainsaw / Hayabusa
 ├── Forensics\
 │   ├── triage_highlights.csv       ← CRITICAL/HIGH/MEDIUM findings, MITRE-tagged
-│   ├── hashes.txt                  ← SHA256 list → pipe to Invoke-MBHashCheck
+│   ├── hashes.txt / hashes.csv     ← every unique SHA256 with path and source
+│   ├── hash_intel.csv              ← -HashLookup: MalwareBazaar verdict per binary
+│   ├── threatfox_iocs.csv          ← -HashLookup: C2 of the malware found, LiveMatch flag
 │   ├── browser_history_all.csv
 │   ├── shadow_copies.csv
 │   └── prefetch.csv                ← attacker tool names flagged
@@ -138,9 +154,7 @@ TRG_HOSTNAME_20260319_091103.zip
     └── ads_scan.csv
 ```
 
-**18 collection modules. One pass. One ZIP.**
-
-A sanitized sample output is available in [`examples/triage_report_sample.html`](examples/triage_report_sample.html).
+**19 modules. One pass. One ZIP.**
 
 ---
 
@@ -150,8 +164,8 @@ A sanitized sample output is available in [`examples/triage_report_sample.html`]
 1. triage_report.html                  → open in browser, check risk banner
 2. Forensics\triage_highlights.csv     → sort Severity DESC — start at CRITICAL
 3. Processes\processes.csv             → filter Suspicious = True, check SHA256
-4. Forensics\hashes.txt                → bulk lookup: Invoke-MBHashCheck / VT / MISP
-5. Network\tcp_connections.csv         → filter IsExternal = True + State = Established
+4. Forensics\hash_intel.csv            → Verdict = MALICIOUS (with -HashLookup); else hashes.txt → VT / MISP
+5. Network\connections_flagged.csv     → Risk = ALERT first, then tcp_connections.csv IsExternal = True
 6. Persistence\autoruns.csv            → unknown entries in Temp / AppData
 7. Persistence\scheduled_tasks.csv     → non-Microsoft task paths and authors
 8. Logs\ (Chainsaw or Hayabusa)        → Sigma rules against raw EVTX
@@ -171,7 +185,7 @@ RDP access, 10 minutes before the cable gets pulled.
 ```
 Forensics\shadow_copies.csv      → empty? vssadmin already ran (T1490)
 Forensics\prefetch.csv           → Rclone? Cobalt Strike loader?
-Network\tcp_connections.csv      → IsExternal + Established → C2 still active?
+Network\connections_flagged.csv → ALERT rows → C2 still active? (-HashLookup: LiveMatch)
 Persistence\scheduled_tasks.csv  → dropper persistence before encryption?
 Logs\evtx_Security.csv           → EID 4688 process creation timeline
 ```
@@ -223,6 +237,44 @@ A process is flagged when one or more of the following apply:
 | **MEDIUM** | Autorun entry outside known software vendors, unusual named pipe, encoded PowerShell in history |
 | **LOW** | Informational findings — non-default firewall rules, ADS present, non-standard service recovery action |
 
+### Network risk score (every TCP socket)
+
+Merged from ZavetSec-NetworkConnections. Each socket gets `Risk` = `ALERT`, `SUSPICIOUS` or `CLEAN`, a human-readable `RiskReason` and a MITRE tag. First rule that matches wins:
+
+| Rule | Risk | MITRE |
+|---|---|---|
+| LOLBin (`powershell`, `certutil`, `mshta`, `rundll32`, `regsvr32`, `bitsadmin`, `msbuild`… 45 names) talks to a public IP | ALERT | T1218 |
+| LOLBin with an internal connection or a listening socket | SUSPICIOUS | T1218 |
+| Process runs from `Temp`, `Users\Public`, `$Recycle.Bin`, `Downloads`, `PerfLogs` | ALERT | T1036 |
+| Authenticode `HashMismatch` / `NotTrusted` | ALERT | T1036.001 |
+| Binary in `AppData\Roaming` or `Desktop`: unsigned → ALERT, signed (Telegram, Zoom…) → SUSPICIOUS | ALERT / SUSP. | T1204.002 |
+| Remote Tor port (9001, 9030, 9050, 9051, 9150) | ALERT | T1090.003 |
+| Remote C2-typical port (4444, 1337, 31337, 6666-6669, 8888…) | ALERT | T1571 |
+| RDP to or from a public IP | ALERT | T1021.001 / T1133 |
+| No publisher, outside `Windows` / `Program Files`, has a remote peer | SUSPICIOUS | — |
+| `-GeoIP`: SUSPICIOUS + remote network is hosting/VPS | → ALERT | — |
+
+The triage session itself (`$PID`) is never flagged. Highlights are grouped per process + reason, so a beacon with 40 sockets is one finding, not 40.
+
+### DNS cache
+
+Merged from ZavetSec-NetworkConnections, retuned to keep false alarms low on Microsoft / Google / CDN telemetry:
+
+- **DNS tunnel** (HIGH, T1071.004) — a label longer than 40 chars of hex / base32 / base64 alphabet (GUID labels from Azure are skipped)
+- **DGA** (MEDIUM, T1568.002) — a registrable name of 12+ chars with more than 80 % consonants/digits, e.g. `xkqjzvtrbhwp.com`. CDN subdomains (`d1q6f0aelx0por.cloudfront.net`) are not scored
+
+Heuristics only: they miss dictionary-based DGAs and slow tunnels.
+
+### Threat intel (`-HashLookup`)
+
+Merged from Invoke-MBHashCheck. For every unique SHA256 collected from processes and services (suspicious ones first):
+
+1. **MalwareBazaar `get_info`** — a hit becomes a **CRITICAL** finding with family, tags and first-seen date
+2. **ThreatFox `search_hash`** for each hit — C2 IPs, domains and URLs linked to that sample
+3. **Live match** — each ThreatFox IOC is compared with this host's current TCP peers, reverse DNS names and DNS cache. A match is a separate **CRITICAL** finding: *Live connection to AsyncRAT C2: upd.exe → 45.x.x.x:4444*
+
+Safety: bad Auth-Key stops at once; 3 network errors in a row stop the lookups instead of retrying for hours. `NOT_FOUND` only means MalwareBazaar has no sample — it is **not** a clean verdict. For a standalone list of hashes or a folder scan, the original [Invoke-MBHashCheck](https://github.com/zavetsec/Invoke-MBHashCheck) still works.
+
 ### Named pipe C2 detection
 
 Pipe names are matched against known patterns for Cobalt Strike (`postex_*`, `msagent_*`), Sliver, Havoc, and Brute Ratel. Pattern list is static — custom C2 profiles with renamed pipes will not be detected. See `$suspiciousPipes` in the script to extend.
@@ -258,13 +310,16 @@ This is not a covert tool. In environments with mature EDR or SIEM coverage, exe
 ## Console output
 
 ```
-  [*] [1/18] Running Processes
-  [+] 142 processes collected | Suspicious=3
-  [*] [3/18] Network State
-  [+] TCP: 47 connections | External=12 | Suspicious=1
-  [!] Suspicious pipe: \\.\pipe\mojo.5688.8052.183894939787788877
+  [*] [2/19] Running Processes
+  [+] Processes=142 | Suspicious=3
+  [*] [3/19] Network State
+  [-] GeoIP off (default): no data leaves this host. Add -GeoIP to enrich public IPs.
+  [+] TCP=47 (estab=21 listen=18 ext=12) | Flagged=2 | DNS flagged=0 | Pipes=96
 ...
-  [*] [17/18] Metadata & File Manifest
+  [*] [17/19] Hashes & Threat Intel
+  [!] HashLookup ON: 118 of 118 SHA256 hashes go to abuse.ch (HTTPS, ~1 per second). Files are not uploaded.
+  [!] MalwareBazaar: 118 checked, 1 known malware, 0 errors. ThreatFox: 4 IOCs, 1 seen live on this host.
+  [*] [18/19] Metadata & File Manifest
   [+] Files collected: 84 | Total: 18.4 MB
   [+] Highlights: CRITICAL=0 HIGH=2 MEDIUM=5 Total=7
   [+] ZIP: TRG_HOST01_20260318_143022.zip (18.4 MB)
@@ -281,6 +336,9 @@ Self-contained `.html` — opens in any browser, no internet required.
 
 - **Risk banner** — CRITICAL / HIGH / MEDIUM / LOW based on finding count
 - **Findings table** — severity, MITRE technique ID, description, remediation hint
+- **Network** — external connections sorted by risk with reason, publisher, parent and command line; a *Flagged* tab; a *DNS Cache* tab sorted by verdict and entropy
+- **Threat Intel** — known malware, ThreatFox C2 with `LiveMatch`, all lookups; or a clear *Not run* note
+- **`ONLINE` in the header** — shows whether GeoIP or hash lookups sent anything off the host
 - **Tabbed sections** per collection module — raw data on demand
 - **Full-value cells** — long entries (command lines, paths, hashes) show the complete value on hover and expand inline on click, so nothing is lost to truncation
 - **Recommended next steps** — investigation workflow built-in
@@ -335,27 +393,19 @@ If PsExec artifacts are a concern for your engagement, copy the script to the ta
 
 ## DFIR pipeline — triage → hash check → verdict
 
+Until 1.4 this took two tools and a copy-paste. Since 1.5 it is one command:
+
 ```powershell
-# Step 1 — collect
-.\Invoke-ZavetSecTriage.ps1 -OutputDir "C:\IR\HOST01"
+$env:ABUSECH_AUTH_KEY = '<key>'
+.\Invoke-ZavetSecTriage.ps1 -OutputDir C:\IR\HOST01 -HashLookup
 
-# Step 2 — bulk hash check against MalwareBazaar + ThreatFox
-.\Invoke-MBHashCheck.ps1 `
-    -ApiKey "YOUR_KEY" `
-    -HashFile "C:\IR\HOST01\Forensics\hashes.txt" `
-    -Quiet -OutputDir "C:\IR\HOST01"
-
-# Step 3 — instant verdict
-$hits = .\Invoke-MBHashCheck.ps1 -ApiKey $key -HashFile "$out\Forensics\hashes.txt" -PassThru |
-    Where-Object Status -eq "MALICIOUS"
-
-if ($hits) {
-    Write-Host "COMPROMISE CONFIRMED: $($hits.Count) malicious process(es)" -ForegroundColor Red
-    $hits | Select-Object Hash, Signature, Tags, TFIOCs | Format-Table
-}
+# Verdict straight from the ZIP
+Expand-Archive C:\IR\HOST01\TRG_*.zip C:\IR\HOST01\x
+Import-Csv C:\IR\HOST01\x\Forensics\hash_intel.csv     | Where-Object Verdict -eq 'MALICIOUS'
+Import-Csv C:\IR\HOST01\x\Forensics\threatfox_iocs.csv | Where-Object LiveMatch -eq 'True'
 ```
 
-"Unknown host" → "confirmed malware family + C2 IPs" in ~8 minutes.
+"Unknown host" → "confirmed malware family + C2 still connected" in one run. On a host that must stay offline, run without `-HashLookup` and check `Forensics\hashes.txt` later from an analyst machine.
 
 ---
 
@@ -368,9 +418,10 @@ Findings are automatically tagged and surfaced in `triage_highlights.csv` and th
 | Persistence | T1053.005, T1547.001, T1547.004, T1547.005, T1546.003, T1546.010, T1546.012, T1546.015 |
 | Credential Access | T1003.001, T1552, T1558.001 |
 | Defense Evasion | T1036.001, T1036.005, T1197, T1490, T1562.001, T1562.004, T1564.004 |
-| Execution | T1059, T1059.001 |
-| C2 / Exfiltration | T1071, T1071.001 |
-| Remote Access | T1219 |
+| Defense Evasion (network) | T1036, T1218 |
+| Execution | T1059, T1059.001, T1204.002 |
+| C2 / Exfiltration | T1071, T1071.001, T1071.004, T1090.003, T1568.002, T1571 |
+| Lateral Movement / Remote Access | T1021.001, T1133, T1219 |
 
 **Example finding from `triage_highlights.csv`:**
 
@@ -405,6 +456,8 @@ Collected artifacts may include credentials-adjacent data and personal informati
 | `Users\ps_history_*.txt` | May contain plaintext passwords typed in the console |
 | `Forensics\browser_history_all.csv` | Full browsing history including authenticated sessions |
 | `Forensics\hashes.txt` | Reveals installed software — handle per engagement NDA |
+| `-HashLookup` | Sends SHA256 hashes (not files) to abuse.ch over HTTPS. Hashes of custom in-house software become visible to a third party |
+| `-GeoIP` | Sends the host's public peer IPs to ip-api.com over **plain HTTP** — readable by anyone on the path, including an attacker on the network |
 | Full ZIP | Treat as sensitive evidence — encrypt in transit, restrict access |
 
 ---
@@ -428,7 +481,7 @@ Collected artifacts may include credentials-adjacent data and personal informati
 |---|---|
 | PowerShell | 5.1+ (built into Windows 8.1 / Server 2012 R2+) |
 | Privileges | Local Administrator |
-| Internet | Not required |
+| Internet | Not required. Optional: `-HashLookup` (abuse.ch, HTTPS + free key), `-GeoIP` (ip-api.com, HTTP) |
 | Install | None |
 | Optional | `sqlite3.exe` alongside script — enables full browser history with titles + timestamps |
 
@@ -454,7 +507,7 @@ Modules that depend on features absent on older builds degrade silently — coll
 
 This script is part of a broader open-source SOC and DFIR toolkit built around one philosophy: **zero dependencies, zero setup, immediate output.**
 
-Every tool in the toolkit runs on stock Windows infrastructure — PowerShell 5.1, no agents, no servers, no internet required. Each one produces a self-contained dark-themed HTML report you can open anywhere and hand to anyone. All tools are PS 5.1 compatible, PsExec/SYSTEM-friendly, and designed to work standalone or chain into a pipeline.
+Every tool in the toolkit runs on stock Windows infrastructure — PowerShell 5.1, no agents, no servers, no internet required by default. Each one produces a self-contained dark-themed HTML report you can open anywhere and hand to anyone. All tools are PS 5.1 compatible, PsExec/SYSTEM-friendly, and designed to work standalone or chain into a pipeline.
 
 The toolkit spans the full incident response and security operations workflow: live host triage and artifact collection, bulk threat intelligence enrichment, infrastructure hardening audits, network reconnaissance and asset discovery, lateral movement detection, and passive OSINT collection. Built for field use — not lab demos, not prepared environments.
 
@@ -466,6 +519,7 @@ The toolkit spans the full incident response and security operations workflow: l
 
 - [x] `LITE` mode — skip raw EVTX for faster, smaller output
 - [x] Per-path hash caching + `-SkipHashing` — faster process phase on busy hosts *(v1.4)*
+- [x] Connection risk scoring, DNS DGA/tunnel checks, opt-in GeoIP and MalwareBazaar/ThreatFox with live C2 matching — NetworkConnections and MBHashCheck merged in *(v1.5)*
 - [ ] Amcache / ShimCache module — additional execution evidence
 - [ ] MFT timeline sampling — recent file creations in high-risk directories
 - [ ] Expandable IOC lists — external config file for pipe patterns, attacker tools, domains

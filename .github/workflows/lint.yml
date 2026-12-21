@@ -28,6 +28,9 @@ jobs:
           $r = @(Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error,Warning)
           $r | Format-Table Severity, RuleName, ScriptName, Line -AutoSize | Out-String -Width 220 | Write-Host
           if (@($r | Where-Object Severity -eq 'Error').Count) { exit 1 }
+      - name: CHECKSUMS.txt matches the script
+        shell: bash
+        run: sha256sum -c CHECKSUMS.txt
       - name: Report stays self-contained
         shell: bash
         run: |

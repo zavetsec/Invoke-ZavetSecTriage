@@ -1,14 +1,16 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    ZavetSec Express Triage v1.4 - Zero-dependency DFIR for live Windows systems.
+    ZavetSec Express Triage v1.5 - Zero-dependency DFIR for live Windows systems.
 .DESCRIPTION
     Collects high-value forensic artifacts. No external tools required.
 
     Modules:
       [1]  System baseline       - OS, domain, uptime, hotfixes, installed software
       [2]  Running processes     - hashes, signatures, parent chains, masquerade check
-      [3]  Network state         - TCP/UDP, DNS cache, ARP, named pipes (C2 detection)
+      [3]  Network state         - TCP/UDP with process context and risk score
+                                   (LOLBins, user-writable paths, C2/Tor ports, unsigned),
+                                   DNS cache entropy (DGA/tunnel), ARP, named pipes (C2)
       [4]  Persistence           - Run keys, Winlogon, IFEO, LSA SSP, tasks, services, WMI
       [5]  User accounts         - local users/groups, sessions, Kerberos tickets
       [6]  PowerShell artifacts  - history all users, language mode
@@ -22,8 +24,13 @@
       [14] Browser history       - 16 browsers, all users, CSV output
       [15] BITS jobs             - stealthy download detection (T1197)
       [16] Clipboard             - text capture, credential pattern detection
-      [17] Metadata & summary    - highlights CSV/JSON, file manifest, ZIP
-      [18] HTML report          - triage_report.html with findings, system info, network, threats
+      [17] Hashes & threat intel - hashes.txt/csv; with -HashLookup: MalwareBazaar +
+                                   ThreatFox, C2 IOCs matched against live connections
+      [18] Metadata & summary    - highlights CSV/JSON, file manifest, ZIP
+      [19] HTML report           - triage_report.html with findings, system info, network, threats
+
+    Offline by default. Nothing leaves the host unless you add -GeoIP or -HashLookup.
+    (Merged in v1.5: ZavetSec-NetworkConnections and Invoke-MBHashCheck.)
 
     Output: <OutputDir>\<hostname>_<timestamp>.zip
 
@@ -42,16 +49,43 @@
 .PARAMETER SkipHashing
     Skip SHA256 + Authenticode on process/service binaries for a fast snapshot.
     Use when speed matters more than binary integrity verification.
+    Also disables -HashLookup (there is nothing to look up).
+.PARAMETER GeoIP
+    ONLINE, opt-in. Send the public remote IPs of current connections to ip-api.com
+    (plain HTTP, no key) for country/ISP/hosting data. A connection already rated
+    SUSPICIOUS that goes to a hosting/VPS network is raised to ALERT.
+    The IP list leaves the host in clear text: avoid on a host under active attack.
+.PARAMETER HashLookup
+    ONLINE, opt-in. Check the SHA256 of every collected process/service binary
+    against MalwareBazaar (abuse.ch). Hits are enriched from ThreatFox, and the C2
+    IPs/domains ThreatFox lists for them are matched against this host's live
+    connections and DNS cache. Only hashes are sent, never files.
+    Needs a free abuse.ch Auth-Key: -ApiKey or the ABUSECH_AUTH_KEY variable.
+.PARAMETER ApiKey
+    abuse.ch Auth-Key for -HashLookup (free at https://auth.abuse.ch).
+    Prefer $env:ABUSECH_AUTH_KEY so the key does not land in shell history.
+.PARAMETER HashLookupLimit
+    Max hashes sent with -HashLookup (default 300). Suspicious binaries go first.
+    abuse.ch is queried at 1 request per second.
 .EXAMPLE
     .\Invoke-ZavetSecTriage.ps1
     .\Invoke-ZavetSecTriage.ps1 -OutputDir C:\DFIR
     .\Invoke-ZavetSecTriage.ps1 -SkipHashing        # fast snapshot, no hashing
+    $env:ABUSECH_AUTH_KEY = '<key>'
+    .\Invoke-ZavetSecTriage.ps1 -HashLookup -GeoIP  # online enrichment
 .NOTES
-    Version   : 1.4
+    Version   : 1.5
     Requires  : PowerShell 5.1+, local Administrator rights
     Encoding  : ASCII-safe (PS 5.1 compatible, no non-ASCII chars)
     External  : none required. sqlite3.exe optional for full browser parse.
-    Changelog : 1.4 - per-path hash/sig caching (major speedup on busy hosts),
+    Changelog : 1.5 - merged ZavetSec-NetworkConnections (connection risk scoring,
+                      publisher/parent/cmdline per connection, DNS entropy, opt-in
+                      -GeoIP) and Invoke-MBHashCheck (opt-in -HashLookup against
+                      MalwareBazaar + ThreatFox, C2 IOCs matched to live connections);
+                      per-PID lookup map and reverse-DNS cache in the network phase;
+                      hashes.txt/csv now written before the manifest so they are listed;
+                      report: Risk column, DNS tab, Threat Intel section, online-mode flag.
+                1.4 - per-path hash/sig caching (major speedup on busy hosts),
                       -SkipHashing switch, null-safe event Message extraction,
                       SKIP_LARGE binaries now surfaced as highlights,
                       HTML report long-cell tooltip + click-to-expand.
@@ -62,7 +96,12 @@ param(
     [string]$OutputDir = $(if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }),
     [ValidateSet('LITE','FULL')]
     [string]$Mode = 'FULL',
-    [switch]$SkipHashing   # skip SHA256/Authenticode on process binaries for a fast snapshot
+    [switch]$SkipHashing,  # skip SHA256/Authenticode on process binaries for a fast snapshot
+    [switch]$GeoIP,        # ONLINE opt-in: ip-api.com for public remote IPs
+    [switch]$HashLookup,   # ONLINE opt-in: MalwareBazaar + ThreatFox for collected SHA256
+    [string]$ApiKey = $env:ABUSECH_AUTH_KEY,
+    [ValidateRange(1,5000)]
+    [int]$HashLookupLimit = 300
 )
 
 Set-StrictMode -Version Latest
@@ -81,7 +120,7 @@ $global:Highlights    = [System.Collections.Generic.List[PSCustomObject]]::new()
 $global:HighlightSeen = [System.Collections.Generic.HashSet[string]]::new()
 $global:StartTime     = Get-Date
 $global:PhaseCount   = 0
-$global:TotalPhases  = 18
+$global:TotalPhases  = 19
 $hostname            = $env:COMPUTERNAME
 $timestamp           = Get-Date -Format 'yyyyMMdd_HHmmss'
 $triageRoot          = Join-Path $env:TEMP "ZS_${hostname}_${timestamp}"
@@ -169,6 +208,30 @@ function Get-FileSignature {
         $sig = Get-AuthenticodeSignature -FilePath $FilePath -EA Stop
         return $sig.Status.ToString()
     } catch { return 'N/A' }
+}
+
+# Status + signer CN in one Authenticode call (the call is the expensive part).
+# Falls back to the PE version-info CompanyName when there is no signer.
+function Get-FileSigInfo {
+    param([string]$FilePath, [switch]$NoAuthenticode)
+    $status = 'N/A'; $pub = ''
+    if (-not $NoAuthenticode) {
+        try {
+            $sig = Get-AuthenticodeSignature -FilePath $FilePath -EA Stop
+            $status = $sig.Status.ToString()
+            if ($sig.SignerCertificate) {
+                $pub = $sig.SignerCertificate.Subject -replace '^.*?CN=("[^"]+"|[^,]+).*$','$1'
+                $pub = $pub.Trim('"')
+            }
+        } catch {}
+    } else { $status = 'SKIPPED' }
+    if (-not $pub) {
+        try {
+            $vi = (Get-Item -LiteralPath $FilePath -Force -EA Stop).VersionInfo
+            if ($vi -and $vi.CompanyName) { $pub = "$($vi.CompanyName)".Trim() }
+        } catch {}
+    }
+    return @{ Status = $status; Publisher = $pub }
 }
 
 function Add-Highlight {
@@ -292,6 +355,193 @@ $c2PipePatterns = @(
     'MSSE-[0-9]+-server', 'postex_ssh_[0-9]+'
 )
 
+# Network risk scoring (merged from ZavetSec-NetworkConnections v1.x)
+# LOLBins that have no business opening network connections on their own
+$netLolbins = @(
+    'certutil','bitsadmin','mshta','wscript','cscript','regsvr32',
+    'rundll32','msiexec','powershell','powershell_ise','pwsh','cmd','wmic','odbcconf','pcalua',
+    'cmstp','expand','extrac32','ieexec','mavinject','msdeploy',
+    'msdt','presentationhost','replace','rpcping','syncappvpublishingserver',
+    'tttracer','vbc','xwizard','appsyncpublishingserver','appvlp',
+    'dnscmd','esentutl','forfiles','hh','infdefaultinstall','makecab',
+    'schtasks','bcdedit','regasm','regsvcs','installutil','msbuild','curl','wget'
+)
+# Ports typical for C2 frameworks, reverse shells and Tor
+$netSuspPorts = @(1337,4444,4445,5555,6666,6667,6668,6669,7777,8888,
+                  9001,9002,9050,9051,9150,31337,12345,54321,1234,65535)
+$netTorPorts  = @(9001,9030,9050,9051,9150)
+$netPortLabel = @{
+    80='HTTP'; 443='HTTPS'; 53='DNS'; 123='NTP'; 25='SMTP'; 465='SMTPS'; 587='SMTP/TLS'
+    993='IMAPS'; 995='POP3S'; 22='SSH'; 3389='RDP'; 5985='WinRM'; 5986='WinRM/TLS'
+    389='LDAP'; 636='LDAPS'; 88='Kerberos'; 445='SMB'; 135='RPC'; 139='NetBIOS'
+    1433='MSSQL'; 3306='MySQL'; 5432='PostgreSQL'; 8080='HTTP-alt'; 8443='HTTPS-alt'
+    9001='Tor ORPort'; 9030='Tor DirPort'; 9050='Tor SOCKS'; 9051='Tor control'; 9150='Tor Browser'
+    4444='Metasploit default'; 31337='Back Orifice'
+}
+
+# True for loopback, unspecified, RFC1918, link-local, CGNAT and IPv6 ULA/link-local.
+function Test-NonPublicIp {
+    param([string]$IP)
+    if ([string]::IsNullOrWhiteSpace($IP)) { return $true }
+    $addr = $null
+    if (-not [System.Net.IPAddress]::TryParse($IP, [ref]$addr)) { return $true }
+    if ([System.Net.IPAddress]::IsLoopback($addr)) { return $true }
+    $b = $addr.GetAddressBytes()
+    if ($b.Length -eq 4) {
+        if ($b[0] -eq 0 -or $b[0] -eq 10 -or $b[0] -ge 224) { return $true }
+        if ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) { return $true }
+        if ($b[0] -eq 192 -and $b[1] -eq 168) { return $true }
+        if ($b[0] -eq 169 -and $b[1] -eq 254) { return $true }
+        if ($b[0] -eq 100 -and $b[1] -ge 64 -and $b[1] -le 127) { return $true }
+        return $false
+    }
+    if ($addr.IsIPv4MappedToIPv6) { return (Test-NonPublicIp $addr.MapToIPv4().ToString()) }
+    if ($addr.IsIPv6LinkLocal -or $addr.IsIPv6SiteLocal -or $addr.IsIPv6Multicast) { return $true }
+    if (($b[0] -band 0xFE) -eq 0xFC) { return $true }   # fc00::/7 ULA
+    $allZero = $true; foreach ($x in $b) { if ($x -ne 0) { $allZero = $false; break } }
+    return $allZero
+}
+
+# Shannon entropy in bits per character
+function Get-StringEntropy {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return 0.0 }
+    $freq = @{}
+    foreach ($ch in $Text.ToCharArray()) {
+        $k = [string]$ch
+        if ($freq.ContainsKey($k)) { $freq[$k]++ } else { $freq[$k] = 1 }
+    }
+    $e = 0.0
+    foreach ($n in $freq.Values) { $q = $n / $Text.Length; $e -= $q * [Math]::Log($q, 2) }
+    return [Math]::Round($e, 2)
+}
+
+# Score one socket. Returns @{ Risk = ALERT|SUSPICIOUS|CLEAN; Reason; Mitre }.
+# Remote* is empty for listening TCP sockets and UDP endpoints.
+function Get-ConnRisk {
+    param(
+        [string]$ProcName, [string]$ProcPath, [string]$Publisher, [string]$SigStatus,
+        [string]$RemoteIP, [int]$RemotePort, [int]$LocalPort, [int]$OwnerPid
+    )
+    $hasRemote = $RemoteIP -and $RemotePort -gt 0 -and
+                 $RemoteIP -notin @('0.0.0.0','::','127.0.0.1','::1')
+    $isPublic  = $hasRemote -and -not (Test-NonPublicIp $RemoteIP)
+    $pn   = ("$ProcName" -replace '\.exe$','').ToLower()
+    $path = "$ProcPath".ToLower()
+    $signedOk = ($SigStatus -eq 'Valid') -or (($SigStatus -in @('SKIPPED','N/A','')) -and $Publisher)
+
+    if ($OwnerPid -eq $PID) { return @{ Risk='CLEAN'; Reason='This triage session'; Mitre='' } }
+
+    if ($pn -in $netLolbins) {
+        if ($isPublic)  { return @{ Risk='ALERT';      Reason="LOLBin $ProcName talks to the internet"; Mitre='T1218' } }
+        if ($hasRemote) { return @{ Risk='SUSPICIOUS'; Reason="LOLBin $ProcName has an internal connection"; Mitre='T1218' } }
+        return @{ Risk='SUSPICIOUS'; Reason="LOLBin $ProcName holds a listening socket"; Mitre='T1218' }
+    }
+    foreach ($sp in @('\temp\','\tmp\','\users\public\','\$recycle.bin\','\downloads\','\perflogs\')) {
+        if ($path.Contains($sp)) {
+            return @{ Risk='ALERT'; Reason="Network process runs from $($sp.Trim('\'))"; Mitre='T1036' }
+        }
+    }
+    if ($SigStatus -in @('HashMismatch','NotTrusted')) {
+        return @{ Risk='ALERT'; Reason="Signature anomaly: $SigStatus"; Mitre='T1036.001' }
+    }
+    foreach ($sp in @('\appdata\roaming\','\desktop\')) {
+        if ($path.Contains($sp)) {
+            # Telegram, Zoom and others live in AppData\Roaming signed: SUSPICIOUS, not ALERT
+            if ($signedOk) { return @{ Risk='SUSPICIOUS'; Reason="Signed app in user profile ($($sp.Trim('\')))"; Mitre='' } }
+            return @{ Risk='ALERT'; Reason="Unsigned binary in user profile ($($sp.Trim('\')))"; Mitre='T1204.002' }
+        }
+    }
+    if ($hasRemote -and $RemotePort -in $netTorPorts) {
+        return @{ Risk='ALERT'; Reason="Tor port $RemotePort"; Mitre='T1090.003' }
+    }
+    if ($hasRemote -and $RemotePort -in $netSuspPorts) {
+        return @{ Risk='ALERT'; Reason="C2-typical remote port $RemotePort"; Mitre='T1571' }
+    }
+    if ($isPublic -and $RemotePort -eq 3389) {
+        return @{ Risk='ALERT'; Reason='Outbound RDP to the internet'; Mitre='T1021.001' }
+    }
+    if ($isPublic -and $LocalPort -eq 3389) {
+        return @{ Risk='ALERT'; Reason='Inbound RDP session from the internet'; Mitre='T1133' }
+    }
+    if (-not $hasRemote -and $LocalPort -in $netSuspPorts) {
+        return @{ Risk='SUSPICIOUS'; Reason="Listening on C2-typical port $LocalPort"; Mitre='T1571' }
+    }
+    if ($hasRemote -and $ProcPath -and -not $Publisher) {
+        $inSafe = $false
+        foreach ($root in @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+            if ($root -and $path.StartsWith($root.ToLower())) { $inSafe = $true; break }
+        }
+        if (-not $inSafe) {
+            return @{ Risk='SUSPICIOUS'; Reason='No publisher, outside Windows/Program Files'; Mitre='' }
+        }
+    }
+    return @{ Risk='CLEAN'; Reason=''; Mitre='' }
+}
+
+# DNS cache name heuristics: DGA (random-looking registrable name) and DNS tunnelling
+# (long hex/base32/base64 labels). Tuned on common Windows/CDN/telemetry names; GUID
+# labels (Azure, Office) are ignored. Heuristic only - expect misses, few false alarms.
+$dnsKnownGood = @('msftconnecttest.com','msftncsi.com')
+function Get-DnsNameRisk {
+    param([string]$Name)
+    $n = "$Name".TrimEnd('.').ToLower()
+    if (-not $n -or $n -notmatch '\.') { return @{ Risk='CLEAN'; Entropy=0.0; Reason='' } }
+    $labels = @($n -split '\.')
+    $host_  = ($labels[0..($labels.Count - 2)]) -join '.'
+    $ent    = Get-StringEntropy $host_
+    if ($n -in $dnsKnownGood) { return @{ Risk='CLEAN'; Entropy=$ent; Reason='' } }
+    foreach ($l in $labels) {
+        if ($l -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { continue }
+        if ($l.Length -gt 40 -and $l -match '^[a-z0-9+/=_-]+$') {
+            return @{ Risk='ALERT'; Entropy=$ent; Reason="Encoded-looking label of $($l.Length) chars (DNS tunnel?)" }
+        }
+    }
+    # Random-looking registrable name, e.g. xkqjzvtrbhwp.com (subdomains of CDNs are skipped)
+    if ($labels.Count -eq 2) {
+        $sld = $labels[0]
+        $nonVowel = ($sld -replace '[aeiouy]','').Length
+        if ($sld.Length -ge 12 -and $sld -notmatch '-' -and $nonVowel -gt ($sld.Length * 0.8) -and
+            (Get-StringEntropy $sld) -ge 2.8) {
+            return @{ Risk='ALERT'; Entropy=$ent; Reason='Random-looking domain (DGA?)' }
+        }
+    }
+    return @{ Risk='CLEAN'; Entropy=$ent; Reason='' }
+}
+
+# ip-api.com batch (opt-in via -GeoIP). Free tier is HTTP only, 100 IPs per call.
+function Get-GeoIpBatch {
+    param([string[]]$IPs)
+    $result = @{}
+    $public = @($IPs | Where-Object { $_ -and -not (Test-NonPublicIp $_) } | Select-Object -Unique)
+    if ($public.Count -eq 0) { return $result }
+    for ($i = 0; $i -lt $public.Count; $i += 100) {
+        $chunk = $public[$i..([Math]::Min($i + 99, $public.Count - 1))]
+        try {
+            $body = ConvertTo-Json -Compress -InputObject @($chunk | ForEach-Object { @{ query = $_ } })
+            $wc = New-Object System.Net.WebClient
+            $wc.Headers.Add('Content-Type', 'application/json')
+            $wc.Headers.Add('User-Agent', 'ZavetSec-Triage')
+            $raw = $wc.UploadString('http://ip-api.com/batch?fields=status,query,country,countryCode,isp,as,hosting', $body)
+            # -InputObject + foreach: PS 5.1 pipes a JSON array out as ONE object
+            $parsed = ConvertFrom-Json -InputObject $raw
+            foreach ($g in $parsed) {
+                if ($g.status -eq 'success' -and $g.query) {
+                    $result[$g.query] = [PSCustomObject]@{
+                        CC = "$($g.countryCode)"; Country = "$($g.country)"; ISP = "$($g.isp)"
+                        AS = "$($g.as)"; Hosting = [bool]$g.hosting
+                    }
+                }
+            }
+            Start-Sleep -Milliseconds 1500   # ip-api: 15 batch requests per minute
+        } catch {
+            Write-Warn "GeoIP batch failed: $($_.Exception.Message)"
+            break
+        }
+    }
+    return $result
+}
+
 # Known attacker tools flagged in Prefetch automatically
 $knownAttackerTools = @(
     'MIMIKATZ', 'MIMI', 'PROCDUMP', 'PROCESSHACKER', 'PCHUNTER',
@@ -315,6 +565,133 @@ $knownAttackerTools = @(
 )
 
 # -------------------------------------------------------
+# THREAT INTEL (merged from Invoke-MBHashCheck v2.1) - used only with -HashLookup
+# -------------------------------------------------------
+$MB_API_URL = 'https://mb-api.abuse.ch/api/v1/'
+$TF_API_URL = 'https://threatfox-api.abuse.ch/api/v1/'
+$TI_UA      = 'ZavetSec-Triage/1.5 (github.com/zavetsec)'
+
+function Get-TIProp {
+    param($Obj, [string]$Name, [string]$Default = '')
+    if ($null -eq $Obj) { return $Default }
+    $p = $Obj.PSObject.Properties[$Name]
+    if ($p -and $null -ne $p.Value -and "$($p.Value)" -ne '') { return "$($p.Value)" }
+    return $Default
+}
+
+function Get-HttpStatus {
+    param($ErrorRecord)
+    try {
+        $resp = $ErrorRecord.Exception.PSObject.Properties['Response']
+        if ($resp -and $resp.Value) {
+            $scp = $resp.Value.PSObject.Properties['StatusCode']
+            if ($scp -and $null -ne $scp.Value) { return [int]$scp.Value }
+        }
+    } catch {}
+    return 0
+}
+
+# POST with retry on 429 / 5xx / network errors. Returns @{ Data; Status; Error }.
+function Invoke-AbuseCh {
+    param([string]$Url, [hashtable]$Body, [string]$Key, [switch]$Json, [int]$Retries = 3)
+    $headers = @{ 'Auth-Key' = $Key; 'User-Agent' = $TI_UA }
+    for ($try = 1; $try -le ($Retries + 1); $try++) {
+        try {
+            if ($Json) {
+                $data = Invoke-RestMethod -Uri $Url -Method POST -Headers $headers -ContentType 'application/json' `
+                        -Body (ConvertTo-Json -Compress -InputObject $Body) -TimeoutSec 30 -ErrorAction Stop
+            } else {
+                $data = Invoke-RestMethod -Uri $Url -Method POST -Headers $headers -Body $Body `
+                        -TimeoutSec 30 -ErrorAction Stop
+            }
+            return @{ Data = $data; Status = 200; Error = '' }
+        } catch {
+            $sc = Get-HttpStatus $_
+            if ($sc -in @(401,403)) { return @{ Data = $null; Status = $sc; Error = "Auth-Key rejected (HTTP $sc)" } }
+            $retryable = ($sc -eq 429) -or ($sc -ge 500) -or ($sc -eq 0)
+            if (-not $retryable -or $try -gt $Retries) {
+                return @{ Data = $null; Status = $sc; Error = "HTTP $sc $($_.Exception.Message)" }
+            }
+            Start-Sleep -Seconds (5 * $try)
+        }
+    }
+    return @{ Data = $null; Status = 0; Error = 'unreachable' }
+}
+
+# MalwareBazaar get_info -> PSCustomObject (Verdict MALICIOUS / NOT_FOUND / ERROR / AUTH_ERROR)
+function Invoke-MBHashLookup {
+    param([string]$Sha256, [string]$Key)
+    $out = [PSCustomObject]@{
+        Verdict = 'ERROR'; Signature = ''; Tags = ''; FileType = ''; FirstSeen = ''
+        Link = "https://bazaar.abuse.ch/sample/$Sha256/"; Error = ''
+    }
+    $r = Invoke-AbuseCh -Url $MB_API_URL -Body @{ query = 'get_info'; hash = $Sha256 } -Key $Key
+    if ($r.Status -in @(401,403)) { $out.Verdict = 'AUTH_ERROR'; $out.Error = $r.Error; return $out }
+    if ($null -eq $r.Data)        { $out.Error = $r.Error; return $out }
+    $qs = Get-TIProp $r.Data 'query_status'
+    switch -Regex ($qs) {
+        '^(unknown_auth_key|unauthenticated|auth_required)$' { $out.Verdict = 'AUTH_ERROR'; $out.Error = $qs; return $out }
+        '^(hash_not_found|no_results)$'                      { $out.Verdict = 'NOT_FOUND'; return $out }
+        '^ok$' { }
+        default { $out.Error = "query_status=$qs"; return $out }
+    }
+    $dp = $r.Data.PSObject.Properties['data']
+    $d  = if ($dp -and $dp.Value) { @($dp.Value)[0] } else { $null }
+    if ($null -eq $d) { $out.Verdict = 'NOT_FOUND'; return $out }
+    $out.Verdict   = 'MALICIOUS'
+    $out.Signature = Get-TIProp $d 'signature'
+    if (-not $out.Signature) {
+        $ptc = $d.PSObject.Properties['popular_threat_classification']
+        if ($ptc -and $ptc.Value) { $out.Signature = Get-TIProp $ptc.Value 'suggested_threat_label' }
+    }
+    $tg = $d.PSObject.Properties['tags']
+    if ($tg -and $tg.Value) { $out.Tags = (@($tg.Value) -join ', ') }
+    $out.FileType  = Get-TIProp $d 'file_type'
+    $out.FirstSeen = Get-TIProp $d 'first_seen'
+    return $out
+}
+
+# ThreatFox search_hash -> IOC objects (C2 IPs, domains, URLs) linked to a sample
+function Invoke-TFHashLookup {
+    param([string]$Sha256, [string]$Key)
+    $r = Invoke-AbuseCh -Url $TF_API_URL -Body @{ query = 'search_hash'; hash = $Sha256 } -Key $Key -Json
+    if ($null -eq $r.Data -or (Get-TIProp $r.Data 'query_status') -ne 'ok') { return @() }
+    $dp = $r.Data.PSObject.Properties['data']
+    if (-not $dp -or -not $dp.Value) { return @() }
+    $seen = @{}
+    return @(@($dp.Value) | ForEach-Object {
+        $ioc = Get-TIProp $_ 'ioc'
+        if ($ioc -and -not $seen.ContainsKey($ioc)) {
+            $seen[$ioc] = $true
+            [PSCustomObject]@{
+                SampleSHA256 = $Sha256
+                IOC          = $ioc
+                IOCType      = Get-TIProp $_ 'ioc_type'
+                ThreatType   = Get-TIProp $_ 'threat_type'
+                Malware      = Get-TIProp $_ 'malware_printable'
+                Confidence   = Get-TIProp $_ 'confidence_level'
+                FirstSeen    = Get-TIProp $_ 'first_seen'
+                LiveMatch    = $false
+                MatchedBy    = ''
+                Link         = "https://threatfox.abuse.ch/browse.php?search=ioc%3A$ioc"
+            }
+        }
+    })
+}
+
+# Host part of an IOC: '1.2.3.4:443' -> 1.2.3.4, 'http://evil.tld/x' -> evil.tld
+function Get-IocHost {
+    param([string]$Ioc, [string]$Type)
+    $v = "$Ioc".Trim().ToLower()
+    if ($Type -eq 'url' -or $v -match '^[a-z]+://') {
+        try { return ([Uri]$v).Host } catch { return '' }
+    }
+    if ($v -match '^\[([0-9a-f:]+)\]:\d+$') { return $Matches[1] }
+    if ($v -match '^(\d{1,3}(\.\d{1,3}){3}):\d+$') { return $Matches[1] }
+    return $v
+}
+
+# -------------------------------------------------------
 # BANNER
 # -------------------------------------------------------
 Clear-Host
@@ -325,7 +702,7 @@ Write-Host '     / // _` \ V / -_)  _||  _\__ \/ -_) _|    ' -ForegroundColor Cy
 Write-Host '    /___\__,_|\_/\___\__| |_| |___/\___\__|    ' -ForegroundColor DarkCyan
 Write-Host ''
 Write-Host '    +--------------------------------------------+' -ForegroundColor DarkGray
-Write-Host '    |  E X P R E S S   T R I A G E   v 1 . 4   |' -ForegroundColor White
+Write-Host '    |  E X P R E S S   T R I A G E   v 1 . 5   |' -ForegroundColor White
 Write-Host '    |  DFIR  //  Zero Dependencies  //  PS 5.1  |' -ForegroundColor Gray
 Write-Host '    +--------------------------------------------+' -ForegroundColor DarkGray
 Write-Host ''
@@ -418,12 +795,18 @@ $largeSkipped = [System.Collections.Generic.HashSet[string]]::new()
 
 function Get-PathHashSig {
     param([string]$Path)
-    if ($SkipHashing) { return @{ Hash = 'SKIPPED'; Sig = 'SKIPPED' } }
     $ck = $Path.ToLower()
     if ($hashCache.ContainsKey($ck)) { return $hashCache[$ck] }
-    $h = Get-FileSHA256 $Path
-    $s = Get-FileSignature $Path
-    $entry = @{ Hash = $h; Sig = $s }
+    if ($SkipHashing) {
+        # No SHA256 / Authenticode, but the version-info publisher is cheap and
+        # the network risk score uses it.
+        $si = Get-FileSigInfo $Path -NoAuthenticode
+        $entry = @{ Hash = 'SKIPPED'; Sig = 'SKIPPED'; Publisher = $si.Publisher }
+    } else {
+        $h  = Get-FileSHA256 $Path
+        $si = Get-FileSigInfo $Path
+        $entry = @{ Hash = $h; Sig = $si.Status; Publisher = $si.Publisher }
+    }
     $hashCache[$ck] = $entry
     return $entry
 }
@@ -435,9 +818,11 @@ $procData = foreach ($p in ($wmiProcs | Sort-Object ProcessId)) {
         $hs    = Get-PathHashSig $path
         $hash  = $hs.Hash
         $sigSt = $hs.Sig
+        $pub   = $hs.Publisher
     } else {
         $hash  = 'N/A'
         $sigSt = 'N/A'
+        $pub   = ''
     }
 
     # A binary too large to hash leaves an unverifiable blind spot - surface it once per
@@ -529,6 +914,7 @@ $procData = foreach ($p in ($wmiProcs | Sort-Object ProcessId)) {
         CommandLine  = if ($cmdLine.Length -gt 300) { $cmdLine.Substring(0,300) } else { $cmdLine }
         SHA256       = $hash
         Signature    = $sigSt
+        Publisher    = $pub
         Owner        = $owner
         Handles      = $p.HandleCount
         WorkingSetMB = [Math]::Round($p.WorkingSetSize / 1MB, 1)
@@ -550,61 +936,134 @@ Write-OK "Processes=$($procData.Count) | Suspicious=$suspCount"
 # -------------------------------------------------------
 Write-Phase 'Network State'
 
-$netConns = Get-NetTCPConnection -EA SilentlyContinue | ForEach-Object {
+# PID -> process record (one pass; avoids a Where-Object scan per socket)
+$procByPid = @{}
+foreach ($pd in $procData) { if ($null -ne $pd.PID) { $procByPid[[int]$pd.PID] = $pd } }
+$rdnsCache = @{}
+
+function Get-ConnContext {
+    param([int]$OwnerPid)
+    $ctx = @{ Name=''; Path=''; Cmd=''; Parent=''; Publisher=''; Sig='' }
+    if ($procByPid.ContainsKey($OwnerPid)) {
+        $pr = $procByPid[$OwnerPid]
+        $ctx.Name = "$($pr.Name)"; $ctx.Path = "$($pr.Path)"; $ctx.Cmd = "$($pr.CommandLine)"
+        $ctx.Publisher = "$($pr.Publisher)"; $ctx.Sig = "$($pr.Signature)"
+        if ($null -ne $pr.PPID -and $procByPid.ContainsKey([int]$pr.PPID)) {
+            $ctx.Parent = "$($procByPid[[int]$pr.PPID].Name) ($($pr.PPID))"
+        } elseif ($null -ne $pr.PPID) { $ctx.Parent = "PID $($pr.PPID) (exited)" }
+    } elseif ($OwnerPid -eq 4) { $ctx.Name = 'System' }
+    elseif ($OwnerPid -eq 0)   { $ctx.Name = 'Idle' }
+    return $ctx
+}
+
+$netConns = @(Get-NetTCPConnection -EA SilentlyContinue | ForEach-Object {
     $conn    = $_
-    $proc    = $procData | Where-Object { $_.PID -eq $conn.OwningProcess } | Select-Object -First 1
+    $ownPid  = [int]$conn.OwningProcess
+    $ctx     = Get-ConnContext $ownPid
+    $rip     = "$($conn.RemoteAddress)"
+    $rport   = [int]$conn.RemotePort
+    $isExt   = -not (Test-NonPublicIp $rip)
     $remHost = ''
-    if ($conn.RemoteAddress -and
-        $conn.RemoteAddress -notin @('0.0.0.0','::','127.0.0.1','::1')) {
-        try { $remHost = [System.Net.Dns]::GetHostEntry($conn.RemoteAddress).HostName } catch {}
+    if ($rip -and $rip -notin @('0.0.0.0','::','127.0.0.1','::1')) {
+        if ($rdnsCache.ContainsKey($rip)) { $remHost = $rdnsCache[$rip] }
+        else {
+            try { $remHost = [System.Net.Dns]::GetHostEntry($rip).HostName } catch {}
+            $rdnsCache[$rip] = $remHost
+        }
     }
-    $isExt = $conn.RemoteAddress -and
-             $conn.RemoteAddress -notin @('0.0.0.0','::','127.0.0.1','::1','') -and
-             $conn.RemoteAddress -notmatch '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|169\.254\.)'
+    $isListen = "$($conn.State)" -eq 'Listen'
+    $r = Get-ConnRisk -ProcName $ctx.Name -ProcPath $ctx.Path -Publisher $ctx.Publisher `
+            -SigStatus $ctx.Sig -RemoteIP $(if ($isListen) { '' } else { $rip }) `
+            -RemotePort $(if ($isListen) { 0 } else { $rport }) -LocalPort ([int]$conn.LocalPort) -OwnerPid $ownPid
 
     [PSCustomObject]@{
-        State         = $conn.State
+        State         = "$($conn.State)"
         LocalAddress  = $conn.LocalAddress
         LocalPort     = $conn.LocalPort
-        RemoteAddress = $conn.RemoteAddress
-        RemotePort    = $conn.RemotePort
+        RemoteAddress = $rip
+        RemotePort    = $rport
+        PortLabel     = if ($netPortLabel.ContainsKey($rport)) { $netPortLabel[$rport] } else { '' }
         RemoteHost    = $remHost
-        PID           = $conn.OwningProcess
-        ProcessName   = if ($proc) { $proc.Name } else { '' }
-        ProcessPath   = if ($proc) { $proc.Path } else { '' }
+        PID           = $ownPid
+        ProcessName   = $ctx.Name
+        ProcessPath   = $ctx.Path
+        Publisher     = $ctx.Publisher
+        Parent        = $ctx.Parent
+        CommandLine   = $ctx.Cmd
         IsExternal    = $isExt
+        Risk          = $r.Risk
+        RiskReason    = $r.Reason
+        Mitre         = $r.Mitre
+        GeoCC         = ''
+        GeoISP        = ''
+        GeoAS         = ''
+        GeoHosting    = ''
     }
+})
+
+# Optional GeoIP enrichment (ONLINE, -GeoIP only)
+$geoData = @{}
+if ($GeoIP) {
+    $pubIPs = @($netConns | Where-Object { $_.IsExternal -and $_.State -ne 'Listen' } |
+        Select-Object -ExpandProperty RemoteAddress -Unique)
+    Write-Warn "GeoIP ON: $($pubIPs.Count) public remote IPs go to ip-api.com over plain HTTP"
+    $geoData = Get-GeoIpBatch -IPs $pubIPs
+    foreach ($c in $netConns) {
+        if ($c.RemoteAddress -and $geoData.ContainsKey($c.RemoteAddress)) {
+            $g = $geoData[$c.RemoteAddress]
+            $c.GeoCC = $g.CC; $c.GeoISP = $g.ISP; $c.GeoAS = $g.AS; $c.GeoHosting = $g.Hosting
+            if ($g.Hosting -and $c.Risk -eq 'SUSPICIOUS') {
+                $c.Risk = 'ALERT'; $c.RiskReason = "$($c.RiskReason) + hosting/VPS network"
+            }
+        }
+    }
+    Write-OK "GeoIP: $($geoData.Count) IPs resolved"
+} else {
+    Write-Info 'GeoIP off (default): no data leaves this host. Add -GeoIP to enrich public IPs.'
 }
 
 $established = @($netConns | Where-Object { $_.State -eq 'Established' })
 $listening   = @($netConns | Where-Object { $_.State -eq 'Listen' })
-$external    = @($netConns | Where-Object { $_.IsExternal })
+$external    = @($netConns | Where-Object { $_.IsExternal -and $_.State -ne 'Listen' })
+$riskyConns  = @($netConns | Where-Object { $_.Risk -ne 'CLEAN' } |
+    Sort-Object @{E={ if ($_.Risk -eq 'ALERT') { 0 } else { 1 } }}, ProcessName)
 
 Save-Csv "$triageRoot\Network\tcp_connections.csv" $netConns
 Save-Csv "$triageRoot\Network\tcp_established.csv" $established
 Save-Csv "$triageRoot\Network\tcp_listening.csv"   $listening
+Save-Csv "$triageRoot\Network\connections_flagged.csv" $riskyConns
 
-$udpConns = Get-NetUDPEndpoint -EA SilentlyContinue | ForEach-Object {
-    $ep   = $_
-    $proc = $procData | Where-Object { $_.PID -eq $ep.OwningProcess } | Select-Object -First 1
+$udpConns = @(Get-NetUDPEndpoint -EA SilentlyContinue | ForEach-Object {
+    $ep     = $_
+    $ownPid = [int]$ep.OwningProcess
+    $ctx    = Get-ConnContext $ownPid
+    $r = Get-ConnRisk -ProcName $ctx.Name -ProcPath $ctx.Path -Publisher $ctx.Publisher `
+            -SigStatus $ctx.Sig -RemoteIP '' -RemotePort 0 -LocalPort ([int]$ep.LocalPort) -OwnerPid $ownPid
     [PSCustomObject]@{
         LocalAddress = $ep.LocalAddress
         LocalPort    = $ep.LocalPort
-        PID          = $ep.OwningProcess
-        ProcessName  = if ($proc) { $proc.Name } else { '' }
-        ProcessPath  = if ($proc) { $proc.Path } else { '' }
+        PID          = $ownPid
+        ProcessName  = $ctx.Name
+        ProcessPath  = $ctx.Path
+        Publisher    = $ctx.Publisher
+        Risk         = $r.Risk
+        RiskReason   = $r.Reason
     }
-}
+})
 Save-Csv "$triageRoot\Network\udp_endpoints.csv" $udpConns
 
-$suspNetProcs = @('powershell','powershell_ise','cmd','wscript','cscript',
-    'mshta','rundll32','regsvr32','certutil','bitsadmin','msiexec',
-    'schtasks','wmic','curl','wget','bcdedit','regasm','installutil')
-foreach ($c in ($external | Where-Object { $_.State -eq 'Established' })) {
-    $pn = ($c.ProcessName -replace '\.exe$','').ToLower()
-    if ($pn -in $suspNetProcs) {
-        Add-Highlight 'Network' 'HIGH' "Suspicious external connection: $($c.ProcessName) -> $($c.RemoteAddress):$($c.RemotePort)" "PID=$($c.PID) Host=$($c.RemoteHost)" 'T1071'
-    }
+# Highlights: one per process + reason, so 40 sockets of one beacon are one finding
+$connGroups = @($netConns | Where-Object { $_.Risk -ne 'CLEAN' -and ($_.Risk -eq 'ALERT' -or $_.IsExternal) } |
+    Group-Object { "$($_.ProcessPath)|$($_.ProcessName)|$($_.Risk)|$($_.RiskReason)" })
+foreach ($g in $connGroups) {
+    $c0   = $g.Group[0]
+    $sev  = if ($c0.Risk -eq 'ALERT') { 'HIGH' } else { 'MEDIUM' }
+    $eps  = @($g.Group | Where-Object { $_.RemoteAddress -and $_.State -ne 'Listen' } |
+              ForEach-Object { "$($_.RemoteAddress):$($_.RemotePort)" } | Select-Object -Unique)
+    $epTxt = if ($eps.Count -gt 0) { ($eps | Select-Object -First 5) -join ', ' } else { "listen :$($c0.LocalPort)" }
+    if ($eps.Count -gt 5) { $epTxt += " (+$($eps.Count - 5) more)" }
+    Add-Highlight 'Network' $sev "$($c0.RiskReason): $($c0.ProcessName) PID=$($c0.PID)" `
+        "Remote=$epTxt Path=$($c0.ProcessPath) Parent=$($c0.Parent) Publisher=$($c0.Publisher)" $(if ($c0.Mitre) { $c0.Mitre } else { 'T1071' })
 }
 
 $namedPipes = [System.Collections.Generic.List[PSCustomObject]]::new()
@@ -717,9 +1176,40 @@ namespace ZS {
 } catch {}
 Save-Csv "$triageRoot\Network\named_pipes.csv" $namedPipes
 
-$dnsCache = Get-DnsClientCache -EA SilentlyContinue |
-    Select-Object Entry, RecordName, RecordType, Data, TimeToLive
+# DNS cache with DGA / tunnel heuristics. MSFT_DNSClientCache exposes Name/Type; the
+# RecordName/RecordType columns seen in the console are view labels, so read both.
+function Get-PropOrEmpty { param($Obj, [string[]]$Names)
+    foreach ($n in $Names) { $p = $Obj.PSObject.Properties[$n]; if ($p -and $null -ne $p.Value) { return $p.Value } }
+    return ''
+}
+$dnsCache = @(Get-DnsClientCache -EA SilentlyContinue | ForEach-Object {
+    $nm = "$(Get-PropOrEmpty $_ @('Entry','Name','RecordName'))"
+    $dr = Get-DnsNameRisk $nm
+    [PSCustomObject]@{
+        Entry      = $nm
+        RecordName = "$(Get-PropOrEmpty $_ @('Name','RecordName'))"
+        RecordType = "$(Get-PropOrEmpty $_ @('Type','RecordType'))"
+        Data       = "$(Get-PropOrEmpty $_ @('Data'))"
+        TimeToLive = Get-PropOrEmpty $_ @('TimeToLive')
+        Entropy    = $dr.Entropy
+        Risk       = $dr.Risk
+        RiskReason = $dr.Reason
+    }
+})
 Save-Csv "$triageRoot\Network\dns_cache.csv" $dnsCache
+$dnsRisky = @($dnsCache | Where-Object { $_.Risk -ne 'CLEAN' } | Sort-Object Entry -Unique)
+if ($dnsRisky.Count -gt 0) {
+    $tun = @($dnsRisky | Where-Object { $_.RiskReason -like '*tunnel*' })
+    $dga = @($dnsRisky | Where-Object { $_.RiskReason -like '*DGA*' })
+    if ($tun.Count -gt 0) {
+        Add-Highlight 'Network' 'HIGH' "DNS cache: $($tun.Count) name(s) with encoded-looking labels (DNS tunnel?)" `
+            (($tun | Select-Object -First 5 | ForEach-Object { $_.Entry }) -join ' | ') 'T1071.004'
+    }
+    if ($dga.Count -gt 0) {
+        Add-Highlight 'Network' 'MEDIUM' "DNS cache: $($dga.Count) random-looking domain(s) (DGA?)" `
+            (($dga | Select-Object -First 5 | ForEach-Object { $_.Entry }) -join ' | ') 'T1568.002'
+    }
+}
 
 Save-Text "$triageRoot\Network\arp_table.txt"   ((& arp -a 2>$null) -join "`n")
 Save-Text "$triageRoot\Network\route_table.txt" ((& route print 2>$null) -join "`n")
@@ -731,7 +1221,7 @@ $ipConf = Get-NetIPAddress -EA SilentlyContinue |
     Select-Object InterfaceAlias, AddressFamily, IPAddress, PrefixLength
 Save-Csv "$triageRoot\Network\ip_addresses.csv" $ipConf
 
-Write-OK "TCP=$($netConns.Count) (estab=$($established.Count) listen=$($listening.Count) ext=$($external.Count)) | Pipes=$($namedPipes.Count)"
+Write-OK "TCP=$($netConns.Count) (estab=$($established.Count) listen=$($listening.Count) ext=$($external.Count)) | Flagged=$($riskyConns.Count) | DNS flagged=$($dnsRisky.Count) | Pipes=$($namedPipes.Count)"
 
 # -------------------------------------------------------
 # 4. PERSISTENCE
@@ -1948,66 +2438,13 @@ try {
 } catch { Write-Warn "Clipboard read error: $_" }
 
 # -------------------------------------------------------
-# 17. METADATA, MANIFEST & SUMMARY
+# 17. HASHES & THREAT INTEL
 # -------------------------------------------------------
-Write-Phase 'Metadata & File Manifest'
+Write-Phase 'Hashes & Threat Intel'
 
-$duration = ((Get-Date) - $global:StartTime).ToString("m'm 's's'")
-$critHL   = ($global:Highlights | Where-Object { $_.Severity -eq 'CRITICAL' }).Count
-$highHL   = ($global:Highlights | Where-Object { $_.Severity -eq 'HIGH'     }).Count
-$medHL    = ($global:Highlights | Where-Object { $_.Severity -eq 'MEDIUM'   }).Count
-$totalHL  = $global:Highlights.Count
-
-$riskLevel = if     ($critHL -gt 0)                   { 'CRITICAL' }
-             elseif ($highHL -gt 5)                   { 'HIGH' }
-             elseif ($highHL -gt 0 -or $medHL -gt 8)  { 'MEDIUM' }
-             else                                     { 'LOW' }
-
-# File manifest with sizes
-$manifest = Get-ChildItem -Path $triageRoot -Recurse -File -EA SilentlyContinue |
-    Sort-Object FullName | ForEach-Object {
-        [PSCustomObject]@{
-            Path   = $_.FullName.Replace($triageRoot, '').TrimStart('\/')
-            SizeKB = [Math]::Round($_.Length / 1KB, 1)
-            SizeMB = [Math]::Round($_.Length / 1MB, 3)
-        }
-    }
-$manifestTotal = if ($manifest) {
-    [Math]::Round(($manifest | Measure-Object SizeKB -Sum).Sum / 1024, 2)
-} else { 0 }
-Save-Csv "$triageRoot\triage_manifest.csv" $manifest
-
-$meta = [ordered]@{
-    TriageVersion  = '1.4'
-    Tool           = 'ZavetSec Express Triage v1.4'
-    Hostname       = $hostname
-    CollectionTime = $global:StartTime.ToString('yyyy-MM-dd HH:mm:ss')
-    Duration       = $duration
-    CollectedBy    = $env:USERNAME
-    RunAsAdmin     = $isAdmin
-    PSVersion      = $PSVersionTable.PSVersion.ToString()
-    OS             = $wmiOS.Caption
-    OSBuild        = $wmiOS.BuildNumber
-    Mode           = $Mode
-    EventLogDays   = $DaysBack
-    RiskLevel      = $riskLevel
-    Highlights     = [ordered]@{ Critical=$critHL; High=$highHL; Medium=$medHL; Total=$totalHL }
-    Files          = [ordered]@{ Count=($manifest | Measure-Object).Count; TotalMB=$manifestTotal }
-}
-Save-Json "$triageRoot\triage_metadata.json" $meta
-Save-Csv  "$triageRoot\Forensics\triage_highlights.csv"  $global:Highlights
-Save-Json "$triageRoot\Forensics\triage_highlights.json" $global:Highlights
-
-Write-OK "Files collected: $(($manifest | Measure-Object).Count) | Total: $manifestTotal MB"
-Write-OK "Highlights: CRITICAL=$critHL HIGH=$highHL MEDIUM=$medHL Total=$totalHL"
-
-# -------------------------------------------------------
-# HASH EXPORT
-# -------------------------------------------------------
 # Consolidate all SHA256 hashes from processes and services into two files:
 #   hashes.txt   - plain list of unique hashes (one per line) for bulk VT / MISP lookup
 #   hashes.csv   - SHA256, FileName, FilePath, Source, Suspicious for analyst review
-
 $hashMap = [System.Collections.Generic.Dictionary[string,PSCustomObject]]::new()
 
 # Source 1: running processes
@@ -2065,6 +2502,169 @@ if ($hashMap.Count -gt 0) {
     Write-Info "Hash export: no valid SHA256 hashes collected"
 }
 
+$intelResults = [System.Collections.Generic.List[PSCustomObject]]::new()
+$tfIocs       = [System.Collections.Generic.List[PSCustomObject]]::new()
+$intelStatus  = 'Not run (offline by default). Re-run with -HashLookup and an abuse.ch Auth-Key.'
+
+if ($HashLookup) {
+    if ($SkipHashing) {
+        $intelStatus = 'Skipped: -SkipHashing was set, there are no hashes to look up.'
+        Write-Warn "HashLookup: $intelStatus"
+    } elseif ([string]::IsNullOrWhiteSpace($ApiKey)) {
+        $intelStatus = 'Skipped: no abuse.ch Auth-Key (-ApiKey or $env:ABUSECH_AUTH_KEY). Free key: https://auth.abuse.ch'
+        Write-Warn "HashLookup: $intelStatus"
+    } elseif ($hashMap.Count -eq 0) {
+        $intelStatus = 'Skipped: no SHA256 hashes were collected.'
+        Write-Warn "HashLookup: $intelStatus"
+    } else {
+        try {
+            [Net.ServicePointManager]::SecurityProtocol =
+                [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        } catch {}
+        $queue = @($hashMap.Values |
+            Sort-Object @{E={ if ($_.Suspicious) { 0 } else { 1 } }}, FileName |
+            Select-Object -First $HashLookupLimit)
+        Write-Warn "HashLookup ON: $($queue.Count) of $($hashMap.Count) SHA256 hashes go to abuse.ch (HTTPS, ~1 per second). Files are not uploaded."
+        $done = 0; $authFail = $false; $errRun = 0; $netFail = $false
+        foreach ($h in $queue) {
+            $done++
+            if ($done % 25 -eq 0) { Write-Info "MalwareBazaar: $done / $($queue.Count)" }
+            $mb = Invoke-MBHashLookup -Sha256 $h.SHA256 -Key $ApiKey
+            if ($mb.Verdict -eq 'AUTH_ERROR') {
+                Write-Warn "abuse.ch rejected the Auth-Key ($($mb.Error)). Lookups stopped."
+                $authFail = $true; break
+            }
+            $intelResults.Add([PSCustomObject]@{
+                Verdict    = $mb.Verdict
+                FileName   = $h.FileName
+                FilePath   = $h.FilePath
+                Source     = $h.Source
+                Suspicious = $h.Suspicious
+                Signature  = $mb.Signature
+                Tags       = $mb.Tags
+                FileType   = $mb.FileType
+                FirstSeen  = $mb.FirstSeen
+                SHA256     = $h.SHA256
+                Link       = if ($mb.Verdict -eq 'MALICIOUS') { $mb.Link } else { '' }
+                Error      = $mb.Error
+            })
+            # Circuit breaker: abuse.ch unreachable (proxy, offline host) -> stop instead of
+            # burning ~30 s of retries on every remaining hash
+            if ($mb.Verdict -eq 'ERROR') { $errRun++ } else { $errRun = 0 }
+            if ($errRun -ge 3) {
+                Write-Warn "abuse.ch: 3 errors in a row ($($mb.Error)). Lookups stopped."
+                $netFail = $true; break
+            }
+            if ($mb.Verdict -eq 'MALICIOUS') {
+                $fam = if ($mb.Signature) { $mb.Signature } else { 'unknown family' }
+                Add-Highlight 'ThreatIntel' 'CRITICAL' "Known malware (MalwareBazaar): $($h.FileName) = $fam" `
+                    "Source=$($h.Source) Path=$($h.FilePath) SHA256=$($h.SHA256) Tags=$($mb.Tags) FirstSeen=$($mb.FirstSeen) $($mb.Link)" 'T1204.002'
+                foreach ($ioc in (Invoke-TFHashLookup -Sha256 $h.SHA256 -Key $ApiKey)) { $tfIocs.Add($ioc) }
+            }
+            Start-Sleep -Milliseconds 1000
+        }
+
+        # ThreatFox C2 for the malware found here vs. what this host talks to right now
+        if ($tfIocs.Count -gt 0) {
+            $liveIp   = @{}
+            foreach ($c in $netConns) {
+                if ($c.RemoteAddress -and $c.State -ne 'Listen') { $liveIp["$($c.RemoteAddress)".ToLower()] = $c }
+            }
+            $liveName = @{}
+            foreach ($d in $dnsCache) { if ($d.Entry) { $liveName["$($d.Entry)".TrimEnd('.').ToLower()] = 'DNS cache' } }
+            foreach ($c in $netConns) { if ($c.RemoteHost) { $liveName["$($c.RemoteHost)".ToLower()] = 'reverse DNS' } }
+            foreach ($ioc in $tfIocs) {
+                $iocHost = Get-IocHost $ioc.IOC $ioc.IOCType
+                if (-not $iocHost) { continue }
+                if ($liveIp.ContainsKey($iocHost)) {
+                    $c = $liveIp[$iocHost]
+                    $ioc.LiveMatch = $true; $ioc.MatchedBy = "TCP $($c.State) PID=$($c.PID) $($c.ProcessName)"
+                    Add-Highlight 'ThreatIntel' 'CRITICAL' "Live connection to $($ioc.Malware) C2: $($c.ProcessName) -> $($c.RemoteAddress):$($c.RemotePort)" `
+                        "ThreatFox IOC=$($ioc.IOC) ($($ioc.ThreatType)) PID=$($c.PID) Path=$($c.ProcessPath) $($ioc.Link)" 'T1071'
+                } elseif ($liveName.ContainsKey($iocHost)) {
+                    $ioc.LiveMatch = $true; $ioc.MatchedBy = $liveName[$iocHost]
+                    Add-Highlight 'ThreatIntel' 'CRITICAL' "$($ioc.Malware) C2 domain seen on this host: $iocHost" `
+                        "Found in $($liveName[$iocHost]). ThreatFox IOC=$($ioc.IOC) ($($ioc.ThreatType)) $($ioc.Link)" 'T1071'
+                }
+            }
+        }
+
+        $malN = @($intelResults | Where-Object { $_.Verdict -eq 'MALICIOUS' }).Count
+        $errN = @($intelResults | Where-Object { $_.Verdict -eq 'ERROR' }).Count
+        $c2N  = @($tfIocs | Where-Object { $_.LiveMatch }).Count
+        $intelStatus = "MalwareBazaar: $($intelResults.Count) checked, $malN known malware, $errN errors. " +
+                       "ThreatFox: $($tfIocs.Count) IOCs, $c2N seen live on this host." +
+                       $(if ($authFail) { ' Stopped early: Auth-Key rejected.' } else { '' }) +
+                       $(if ($netFail) { ' Stopped early: abuse.ch unreachable.' } else { '' }) +
+                       $(if ($hashMap.Count -gt $queue.Count) { " Limit -HashLookupLimit=$HashLookupLimit reached." } else { '' }) +
+                       ' NOT_FOUND does not mean clean.'
+        if ($malN -gt 0 -or $authFail -or $netFail) { Write-Warn $intelStatus } else { Write-OK $intelStatus }
+    }
+} else {
+    Write-Info 'HashLookup off (default): hashes stay on this host. Add -HashLookup to check them on abuse.ch.'
+}
+Save-Csv "$triageRoot\Forensics\hash_intel.csv"     $intelResults
+Save-Csv "$triageRoot\Forensics\threatfox_iocs.csv" $tfIocs
+
+# -------------------------------------------------------
+# 18. METADATA, MANIFEST & SUMMARY
+# -------------------------------------------------------
+Write-Phase 'Metadata & File Manifest'
+
+$duration = ((Get-Date) - $global:StartTime).ToString("m'm 's's'")
+$critHL   = ($global:Highlights | Where-Object { $_.Severity -eq 'CRITICAL' }).Count
+$highHL   = ($global:Highlights | Where-Object { $_.Severity -eq 'HIGH'     }).Count
+$medHL    = ($global:Highlights | Where-Object { $_.Severity -eq 'MEDIUM'   }).Count
+$totalHL  = $global:Highlights.Count
+
+$riskLevel = if     ($critHL -gt 0)                   { 'CRITICAL' }
+             elseif ($highHL -gt 5)                   { 'HIGH' }
+             elseif ($highHL -gt 0 -or $medHL -gt 8)  { 'MEDIUM' }
+             else                                     { 'LOW' }
+
+# File manifest with sizes
+$manifest = Get-ChildItem -Path $triageRoot -Recurse -File -EA SilentlyContinue |
+    Sort-Object FullName | ForEach-Object {
+        [PSCustomObject]@{
+            Path   = $_.FullName.Replace($triageRoot, '').TrimStart('\/')
+            SizeKB = [Math]::Round($_.Length / 1KB, 1)
+            SizeMB = [Math]::Round($_.Length / 1MB, 3)
+        }
+    }
+$manifestTotal = if ($manifest) {
+    [Math]::Round(($manifest | Measure-Object SizeKB -Sum).Sum / 1024, 2)
+} else { 0 }
+Save-Csv "$triageRoot\triage_manifest.csv" $manifest
+
+$meta = [ordered]@{
+    TriageVersion  = '1.5'
+    Tool           = 'ZavetSec Express Triage v1.5'
+    Hostname       = $hostname
+    CollectionTime = $global:StartTime.ToString('yyyy-MM-dd HH:mm:ss')
+    Duration       = $duration
+    CollectedBy    = $env:USERNAME
+    RunAsAdmin     = $isAdmin
+    PSVersion      = $PSVersionTable.PSVersion.ToString()
+    OS             = $wmiOS.Caption
+    OSBuild        = $wmiOS.BuildNumber
+    Mode           = $Mode
+    EventLogDays   = $DaysBack
+    RiskLevel      = $riskLevel
+    OnlineLookups  = [ordered]@{
+        GeoIP      = [bool]$GeoIP
+        HashLookup = [bool]($HashLookup -and $intelResults.Count -gt 0)
+        Note       = 'Lists the data that left the host during collection'
+    }
+    Highlights     = [ordered]@{ Critical=$critHL; High=$highHL; Medium=$medHL; Total=$totalHL }
+    Files          = [ordered]@{ Count=($manifest | Measure-Object).Count; TotalMB=$manifestTotal }
+}
+Save-Json "$triageRoot\triage_metadata.json" $meta
+Save-Csv  "$triageRoot\Forensics\triage_highlights.csv"  $global:Highlights
+Save-Json "$triageRoot\Forensics\triage_highlights.json" $global:Highlights
+
+Write-OK "Files collected: $(($manifest | Measure-Object).Count) | Total: $manifestTotal MB"
+Write-OK "Highlights: CRITICAL=$critHL HIGH=$highHL MEDIUM=$medHL Total=$totalHL"
+
 # -------------------------------------------------------
 # HTML REPORT
 # -------------------------------------------------------
@@ -2100,6 +2700,10 @@ function ConvertTo-HtmlTable {
                 switch ($val) { 'Block'{$classes.Add('bad')} 'Allow'{$classes.Add('ok')} }
             }
             if ($h -eq 'IsExternal' -and $val -eq $true) { $classes.Add('warn') }
+            if ($h -in @('Risk','Verdict')) {
+                switch ($val) { 'ALERT'{$classes.Add('bad')} 'MALICIOUS'{$classes.Add('bad')} 'SUSPICIOUS'{$classes.Add('warn')} 'ERROR'{$classes.Add('warn')} }
+            }
+            if ($h -eq 'LiveMatch' -and $val -eq $true) { $classes.Add('bad') }
 
             # Long cells get the full (HTML-encoded) value in a title attribute so the
             # native tooltip shows complete data on hover, and class 'long' so a single
@@ -2132,8 +2736,37 @@ $riskColor = switch ($riskLevel) {
 }
 
 # Build external connections list for report (single pass, used multiple times)
+$extCols = @('Risk','RiskReason','ProcessName','PID','RemoteAddress','RemotePort','PortLabel','RemoteHost')
+if ($GeoIP) { $extCols += @('GeoCC','GeoISP','GeoHosting') }
+$extCols += @('Publisher','Parent','ProcessPath','CommandLine')
 $extConns = @($netConns | Where-Object { $_.IsExternal -and $_.State -eq 'Established' } |
-    Select-Object ProcessName, ProcessPath, LocalAddress, LocalPort, RemoteAddress, RemotePort, RemoteHost, PID)
+    Sort-Object @{E={ switch ($_.Risk) { 'ALERT' {0} 'SUSPICIOUS' {1} default {2} } }}, ProcessName |
+    Select-Object $extCols)
+$onlineTxt = @()
+if ($GeoIP) { $onlineTxt += 'GeoIP (ip-api.com)' }
+if ($HashLookup -and $intelResults.Count -gt 0) { $onlineTxt += 'hashes (abuse.ch)' }
+$onlineTxt = if ($onlineTxt.Count -gt 0) { $onlineTxt -join ' + ' } else { 'OFF' }
+$intelMal = @($intelResults | Where-Object { $_.Verdict -eq 'MALICIOUS' })
+$intelBadge = if ($HashLookup -and $intelResults.Count -gt 0) { "CHECKED: $($intelResults.Count) / MALWARE: $($intelMal.Count) / C2 LIVE: $(@($tfIocs | Where-Object { $_.LiveMatch }).Count)" } else { 'NOT RUN' }
+$intelTabsHtml = ''
+if ($intelResults.Count -gt 0) {
+    $intelTabsHtml = @"
+  <div class="tabs">
+    <button class="tab-btn active" onclick="showTab(this,'ti-mal')">Known malware ($($intelMal.Count))</button>
+    <button class="tab-btn" onclick="showTab(this,'ti-c2')">ThreatFox C2 ($($tfIocs.Count))</button>
+    <button class="tab-btn" onclick="showTab(this,'ti-all')">All lookups</button>
+  </div>
+  <div id="ti-mal" class="tab-pane active">
+    $(if ($intelMal.Count -gt 0) { ConvertTo-HtmlTable ($intelMal | Select-Object Verdict,FileName,Signature,Tags,Source,FilePath,FirstSeen,SHA256,Link) 200 } else { '<p class="empty">No collected binary is known to MalwareBazaar</p>' })
+  </div>
+  <div id="ti-c2" class="tab-pane">
+    $(if ($tfIocs.Count -gt 0) { ConvertTo-HtmlTable ($tfIocs | Sort-Object @{E={ -not $_.LiveMatch }} | Select-Object LiveMatch,MatchedBy,Malware,IOC,IOCType,ThreatType,Confidence,FirstSeen,Link) 300 } else { '<p class="empty">No ThreatFox IOCs for the samples found</p>' })
+  </div>
+  <div id="ti-all" class="tab-pane">
+    $(ConvertTo-HtmlTable ($intelResults | Select-Object Verdict,FileName,Source,Suspicious,Signature,FilePath,SHA256,Error) 500)
+  </div>
+"@
+}
 
 # Collect system disk info
 $diskInfo = Get-WmiObject Win32_LogicalDisk -EA SilentlyContinue |
@@ -2693,7 +3326,7 @@ td.warn { color:var(--yellow); }
       <div class="brand-icon">&#9670;</div>
       <div class="header-title">
         <h1>Triage Report</h1>
-        <div class="sub">ZavetSec Express Triage v1.4 <span class="dot"></span> DFIR <span class="dot"></span> Zero Dependencies</div>
+        <div class="sub">ZavetSec Express Triage v1.5 <span class="dot"></span> DFIR <span class="dot"></span> Zero Dependencies</div>
       </div>
     </div>
     <div class="risk-badge">$riskLevel</div>
@@ -2707,6 +3340,7 @@ td.warn { color:var(--yellow); }
     <div class="meta-item">DURATION <span>$duration</span></div>
     <div class="meta-item">ADMIN <span>$isAdmin</span></div>
     <div class="meta-item">OPERATOR <span>$($sysInfo.CollectedBy)</span></div>
+    <div class="meta-item">ONLINE <span>$onlineTxt</span></div>
   </div>
 </div>
 
@@ -2726,6 +3360,7 @@ td.warn { color:var(--yellow); }
   <a href="#sysinfo">&#9632; System</a>
   <a href="#processes">&#9632; Processes</a>
   <a href="#network">&#9632; Network</a>
+  <a href="#intel">&#9632; Threat Intel</a>
   <a href="#persistence">&#9632; Persistence</a>
   <a href="#mitre">&#9632; MITRE</a>
   <a href="#nextsteps">&#9632; Next Steps</a>
@@ -2797,32 +3432,51 @@ $hlBadges
   <div class="section-hdr">
     <span class="section-num">04</span>
     <h2>Network</h2>
-    <span class="badge">ESTAB: $($established.Count) / LISTEN: $listenCnt / EXT: $extEstab / UDP: $udpCnt</span>
+    <span class="badge">ESTAB: $($established.Count) / LISTEN: $listenCnt / EXT: $extEstab / UDP: $udpCnt / FLAGGED: $($riskyConns.Count)</span>
   </div>
   <div class="tabs">
     <button class="tab-btn active" onclick="showTab(this,'net-ext')">External Connections</button>
+    <button class="tab-btn" onclick="showTab(this,'net-flag')">Flagged ($($riskyConns.Count))</button>
     <button class="tab-btn" onclick="showTab(this,'net-all')">All TCP</button>
     <button class="tab-btn" onclick="showTab(this,'net-listen')">Listening</button>
+    <button class="tab-btn" onclick="showTab(this,'net-dns')">DNS Cache ($($dnsRisky.Count) flagged)</button>
     <button class="tab-btn" onclick="showTab(this,'net-pipes')">Named Pipes</button>
   </div>
   <div id="net-ext" class="tab-pane active">
     $(if ($extConns.Count -gt 0) { ConvertTo-HtmlTable $extConns 200 } else { '<p class="empty">No established external connections</p>' })
   </div>
+  <div id="net-flag" class="tab-pane">
+    $(if ($riskyConns.Count -gt 0) { ConvertTo-HtmlTable ($riskyConns | Select-Object Risk,RiskReason,State,ProcessName,PID,RemoteAddress,RemotePort,LocalPort,Publisher,Parent,ProcessPath,Mitre) 300 } else { '<p class="empty">No socket matched a risk rule</p>' })
+  </div>
   <div id="net-all" class="tab-pane">
-    $(ConvertTo-HtmlTable ($netConns | Select-Object State,LocalAddress,LocalPort,RemoteAddress,RemotePort,RemoteHost,ProcessName,ProcessPath,IsExternal) 300)
+    $(ConvertTo-HtmlTable ($netConns | Select-Object State,Risk,LocalAddress,LocalPort,RemoteAddress,RemotePort,RemoteHost,ProcessName,ProcessPath,IsExternal) 300)
   </div>
   <div id="net-listen" class="tab-pane">
-    $(ConvertTo-HtmlTable ($listening | Select-Object LocalAddress,LocalPort,ProcessName,ProcessPath,PID) 200)
+    $(ConvertTo-HtmlTable ($listening | Select-Object LocalAddress,LocalPort,Risk,ProcessName,Publisher,ProcessPath,PID) 200)
+  </div>
+  <div id="net-dns" class="tab-pane">
+    $(ConvertTo-HtmlTable ($dnsCache | Sort-Object @{E={ switch ($_.Risk) { 'ALERT' {0} 'SUSPICIOUS' {1} default {2} } }}, @{E='Entropy';Descending=$true} | Select-Object Risk,RiskReason,Entry,RecordType,Data,Entropy,TimeToLive) 300)
   </div>
   <div id="net-pipes" class="tab-pane">
     $(ConvertTo-HtmlTable ($namedPipes | Select-Object PipeName,OwnerPID,ProcessName,ProcessPath,Suspicious) 300)
   </div>
 </div>
 
+<!-- THREAT INTEL -->
+<div class="section" id="intel">
+  <div class="section-hdr">
+    <span class="section-num">05</span>
+    <h2>Threat Intel</h2>
+    <span class="badge">$intelBadge</span>
+  </div>
+  <p class="empty">$([System.Web.HttpUtility]::HtmlEncode($intelStatus))</p>
+$intelTabsHtml
+</div>
+
 <!-- PERSISTENCE -->
 <div class="section" id="persistence">
   <div class="section-hdr">
-    <span class="section-num">05</span>
+    <span class="section-num">06</span>
     <h2>Persistence</h2>
     <span class="badge">AUTORUNS: $($persistItems.Count) / TASKS: $($tasks.Count) / SERVICES: $($services.Count)</span>
   </div>
@@ -2846,12 +3500,12 @@ $hlBadges
 <!-- MITRE ATT&CK -->
 <div class="section" id="mitre">
   <div class="section-hdr">
-    <span class="section-num">06</span>
+    <span class="section-num">07</span>
     <h2>MITRE ATT&amp;CK</h2>
     <span class="badge">$($mitreList.Count) TECHNIQUES</span>
   </div>
   <div class="mitre-grid">
-$(($mitreList | ForEach-Object { "    <div class='mitre-tag'><a href='https://attack.mitre.org/techniques/$($_.Technique -replace '\.','/') ' target='_blank'>$($_.Technique)</a><span class='mitre-cnt'>x$($_.Count)</span></div>" }) -join "`n")
+$(($mitreList | ForEach-Object { "    <div class='mitre-tag'><a href='https://attack.mitre.org/techniques/$($_.Technique -replace '\.','/')' target='_blank'>$($_.Technique)</a><span class='mitre-cnt'>x$($_.Count)</span></div>" }) -join "`n")
   </div>
   <br>
   $(ConvertTo-HtmlTable $mitreList 50)
@@ -2861,13 +3515,14 @@ $(($mitreList | ForEach-Object { "    <div class='mitre-tag'><a href='https://at
 <!-- NEXT STEPS -->
 <div class="section" id="nextsteps">
   <div class="section-hdr">
-    <span class="section-num">07</span>
+    <span class="section-num">08</span>
     <h2>Recommended Next Steps</h2>
   </div>
   <ol class="steps">
     <li>Review <strong>Forensics\triage_highlights.csv</strong> - sort by Severity column, focus CRITICAL/HIGH first</li>
     <li>Filter suspicious processes: <span class="cmd">Processes\processes.csv</span> - column Suspicious=True</li>
-    <li>Examine external connections: <span class="cmd">Network\tcp_connections.csv</span> - column IsExternal=True</li>
+    <li>Examine flagged connections: <span class="cmd">Network\connections_flagged.csv</span> (Risk=ALERT first), then <span class="cmd">tcp_connections.csv</span> IsExternal=True</li>
+    <li>Check binaries against threat intel: re-run with <span class="cmd">-HashLookup</span> or submit <span class="cmd">Forensics\hashes.txt</span> to your TI platform. NOT_FOUND is not proof of clean</li>
     <li>Check browser history for C2/exfil domains: <span class="cmd">Forensics\browser_history_all.csv</span></li>
     <li>Review persistence mechanisms: <span class="cmd">Persistence\autoruns.csv</span> + <span class="cmd">scheduled_tasks.csv</span></li>
     <li>Run Sigma rules against collected EVTX: <span class="cmd">chainsaw hunt Logs\ --sigma rules\ --mapping mapping.yml</span></li>
@@ -2881,7 +3536,7 @@ $(($mitreList | ForEach-Object { "    <div class='mitre-tag'><a href='https://at
 </div><!-- /main -->
 
 <div class="footer">
-  <span><span class="footer-brand">&#9670; ZAVETSEC</span> &nbsp;&nbsp; Express Triage v1.4 &nbsp;|&nbsp; Host: $hostname &nbsp;|&nbsp; Collected: $htmlCollectionTime</span>
+  <span><span class="footer-brand">&#9670; ZAVETSEC</span> &nbsp;&nbsp; Express Triage v1.5 &nbsp;|&nbsp; Host: $hostname &nbsp;|&nbsp; Collected: $htmlCollectionTime</span>
   <span>Generated: $htmlNow &nbsp;|&nbsp; <a href="https://github.com/zavetsec/" target="_blank">github.com/zavetsec</a></span>
 </div>
 
@@ -2950,6 +3605,7 @@ Write-Host "    [>] Host      : $hostname"   -ForegroundColor Green
 Write-Host "    [>] Mode      : $Mode"       -ForegroundColor $(if($Mode -eq 'LITE'){'Cyan'}else{'Green'})
 Write-Host "    [>] Hashing   : $(if($SkipHashing){'SKIPPED'}else{"ON ($($hashCache.Count) unique binaries)"})" -ForegroundColor $(if($SkipHashing){'Yellow'}else{'Green'})
 Write-Host "    [>] Admin     : $isAdmin"    -ForegroundColor $(if($isAdmin){'Green'}else{'Red'})
+Write-Host "    [>] Online    : $onlineTxt"  -ForegroundColor $(if($onlineTxt -eq 'OFF'){'Green'}else{'Yellow'})
 Write-Host "    [>] Duration  : $duration"   -ForegroundColor Green
 Write-Host "    [>] ZIP       : $zipPath"    -ForegroundColor Green
 Write-Host "    [>] Size      : $zipMB MB"   -ForegroundColor Green

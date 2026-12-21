@@ -2210,8 +2210,6 @@ $html = @"
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Triage Report - $hostname</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;700&family=Rajdhani:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
 :root {
   --bg:        #0a0d10;
@@ -2231,8 +2229,8 @@ $html = @"
   --text:      #b0bec8;
   --text2:     #6a7f8e;
   --text3:     #3d5060;
-  --font:      'JetBrains Mono', 'Consolas', monospace;
-  --font-ui:   'Rajdhani', 'Consolas', monospace;
+  --font:      'JetBrains Mono','Cascadia Mono',Consolas,'DejaVu Sans Mono',monospace;
+  --font-ui:   'Rajdhani','Segoe UI','Bahnschrift','DejaVu Sans',sans-serif;
 }
 @keyframes scanline {
   0%   { transform:translateY(-100%); }

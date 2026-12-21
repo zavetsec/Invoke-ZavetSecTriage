@@ -10,6 +10,7 @@
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen)](.)
 [![License](https://img.shields.io/badge/License-MIT-30d158)](LICENSE)
 [![Version](https://img.shields.io/badge/Version-1.4-ff6b00)](CHANGELOG.md)
+[![lint](https://github.com/zavetsec/Invoke-ZavetSecTriage/actions/workflows/lint.yml/badge.svg)](https://github.com/zavetsec/Invoke-ZavetSecTriage/actions/workflows/lint.yml)
 
 </div>
 
